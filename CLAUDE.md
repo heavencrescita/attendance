@@ -1,0 +1,50 @@
+# BWC Attendance App
+
+Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven Crescita).
+
+## Structure
+- `index.html`, `manager.html`, `admin.html`, `me.html` — frontend, served via GitHub Pages at
+  `https://heavencrescita.github.io/attendance/` (this repo, no build step, no CNAME).
+- `backend/Code.js` — the Google Apps Script backend. Google requires `.gs`; clasp uses `.js` locally
+  and maps it back on push. Edit this file directly, same as any other.
+- `.clasp.json` — points at the live Apps Script project (`scriptId`), `rootDir: backend`.
+
+## Backend workflow (clasp)
+1. Edit `backend/Code.js`.
+2. `clasp push` — syncs to the Apps Script **editor** (not yet live).
+3. `clasp deploy` — publishes a **new version** to the existing web app deployment (same URL, same
+   deployment ID). This is a production ship — confirm with the user before running it, same as a
+   browser Deploy click would be.
+4. Current production version: **32**, deployed 2026-11-26. A lock-timeout fix (`backend/Code.js`
+   `punch_`, tagged `LOCK_BUSY`) and the matching `index.html` auto-retry were pushed to the editor
+   on 2026-11-30 but **not yet deployed** — that's the next thing to confirm with the user.
+
+## Conventions
+- Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
+  use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side
+  data access, e.g. a temporary debug function, removed again before saving.
+- Git commits end with:
+  ```
+  Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+  Claude-Session: https://claude.ai/code/session_01UbFkDVrS7bRTELAQm5GAsC
+  ```
+  (update the session URL to whatever the current session's actually is)
+- The person you're working with wants direct pushback over agreement — see their stated
+  preferences if this session has them; otherwise default to plain, direct technical answers over
+  hedging.
+
+## Known backlog (not yet done, roughly by priority)
+- `admin.html`: `act()` POST helper has no double-submit guard.
+- No `LockService` around `reviewRequest_`, `bulkApproveFaceResets_`, `resetPin_`, `bulkPins_`,
+  `addReg_`/`delReg_`, `staffRespond_`.
+- `punch_`/`staffStatus_` do full unfiltered `Punches` sheet scans; `bootstrap_`/`portal_` make
+  10-15+ `rows_()` calls per request. Perf, not correctness.
+- `importMonth_`/`saveEmployee_`/`saveStore_` silently swallow bad numeric input into defaults
+  instead of rejecting it.
+- CSV/XLSX export formula-injection exposure (unescaped leading `=`/`+`/`-`/`@`).
+- `manager.html`: capture-button-enabled-before-camera-ready race; no supervised employee
+  face-enrollment flow; black/frozen-camera self-healing fix from `index.html` not ported;
+  duplicate `id="ov"` in the shift editor.
+- WAFF-180 (Sowfika Kola): repeated `FACE_MATCH_FAILED` in the face-check-failure log — likely a
+  stale reference photo. The admin "Force face re-enrollment" tool can fix it; not yet done, it's
+  the user's call.
