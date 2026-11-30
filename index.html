@@ -653,14 +653,27 @@ async function startCheck() {
   delete live.strip;
   $('b-punch').innerHTML = 'Saving… <small>சேமிக்கப்படுகிறது</small>';
   const best = S.best; const myId = S.id, myPin = S.pin, myNonce = S.ch.nonce; stopDevices();
+  const punchBody = { action: 'punch', id: myId, pin: myPin, nonce: myNonce, liveness: live, selfie, faceDescriptor,
+    lat: best ? best.lat : null, lng: best ? best.lng : null, acc: best ? best.accuracy : null, gpsError: S.gpsError, ua: navigator.userAgent };
   try {
-    const r = await api({ action: 'punch', id: myId, pin: myPin, nonce: myNonce, liveness: live, selfie, faceDescriptor,
-      lat: best ? best.lat : null, lng: best ? best.lng : null, acc: best ? best.accuracy : null, gpsError: S.gpsError, ua: navigator.userAgent });
+    let r;
+    try {
+      r = await api(punchBody);
+    } catch (e) {
+      // The server was momentarily out of lock capacity before it wrote anything — safe to retry once with
+      // the exact same selfie (nothing was saved yet, so there's no duplicate-photo risk) without bothering
+      // the employee with an error they'd have to notice and act on themselves.
+      if (!/^LOCK_BUSY/.test(e.message) || myGen !== gen) throw e;
+      $('b-punch').innerHTML = 'Server was busy — retrying… <small>மீண்டும் முயற்சிக்கிறது</small>';
+      await new Promise(res => setTimeout(res, 1500));
+      if (myGen !== gen) return;
+      r = await api(punchBody);
+    }
     if (myGen !== gen) return;   // result belongs to a session that's already been logged out of — don't show it
     showResult(r);
   } catch (e) {
     if (myGen !== gen) return;   // the employee already logged out while this punch was in flight — the new session's screen isn't this error's to show
-    err('e-punch', 'Not saved: ' + e.message + ' · பதிவு ஆகவில்லை');
+    err('e-punch', 'Not saved: ' + e.message.replace(/^LOCK_BUSY:\s*/, '') + ' · பதிவு ஆகவில்லை');
     $('b-punch').innerHTML = 'Log in again<small>மீண்டும் உள்நுழையவும்</small>'; $('b-punch').disabled = false; $('b-punch').onclick = logout;
   }
 }

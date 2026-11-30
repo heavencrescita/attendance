@@ -117,7 +117,11 @@ function punch_(p) {
   const selfieHash = bytesHash_(selfieBytes);
   if (rows_('Punches').some(r => r.empId === emp.id && r.selfieHash === selfieHash)) throw new Error('This photo was already used before. Take a new live selfie.');
   const lock = LockService.getScriptLock();
-  lock.waitLock(10000);   // was 20000 — fail fast and ask the phone to retry rather than piling up queued executions
+  // was 20000 — fail fast and ask the phone to retry rather than piling up queued executions. A timeout here
+  // happens BEFORE anything is written (no row, no auto-enroll), so it's always safe to retry with the same
+  // selfie — tagged LOCK_BUSY so the client can retry automatically instead of the employee just seeing an
+  // error and possibly walking away with their punch never recorded.
+  try { lock.waitLock(10000); } catch (e) { throw new Error('LOCK_BUSY: The server was busy for a moment — please tap Punch again.'); }
   let rowNum, type, when, result;
   try {
     const now = Date.now();
