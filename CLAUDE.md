@@ -15,9 +15,13 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
 3. `clasp deploy` — publishes a **new version** to the existing web app deployment (same URL, same
    deployment ID). This is a production ship — confirm with the user before running it, same as a
    browser Deploy click would be.
-4. Current production version: **32**, deployed 2026-11-26. A lock-timeout fix (`backend/Code.js`
-   `punch_`, tagged `LOCK_BUSY`) and the matching `index.html` auto-retry were pushed to the editor
-   on 2026-11-30 but **not yet deployed** — that's the next thing to confirm with the user.
+4. Production deployment ID: `AKfycbzZzIRS-eO9MykhaJ9MEnDy32U5HEWOyf_WioqUlzUulfICsZ1Gm6ohePmuBmDYdAKx`
+   (all four pages call it). Ship with
+   `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
+   Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
+   After deploying, tag the commit `backend-v<N>` and push the tag.
+5. Current production version: **33**, deployed 2026-12-01 (the `LOCK_BUSY` punch lock-timeout fix;
+   the matching `index.html` auto-retry is live on GitHub Pages).
 
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
