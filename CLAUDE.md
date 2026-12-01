@@ -20,7 +20,7 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **33**, deployed 2026-12-01 (the `LOCK_BUSY` punch lock-timeout fix;
+5. Current production version: **34**, deployed 2026-12-01 (face check: one head turn, photo punch fallback). v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
 6. Pushing `main` publishes the pages on GitHub Pages at once. When a change spans both, deploy the
