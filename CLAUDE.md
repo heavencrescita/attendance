@@ -34,6 +34,12 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   "Punch with a photo": a time + GPS-stamped photo, liveness method `fallback`, always FLAGGED for HR.
 - Only a punch that passed the live check can auto-enroll the reference photo.
 - Admin Review cards show the photo on file next to the punch selfie.
+- Since v35: `Employees.faceDescriptor` holds a JSON list of up to 5 reference faces (older rows and
+  manager/admin enrollment hold a single one — `faceTemplates_()` reads both). A punch matches the
+  closest. Index 0 (original enrollment) is never replaced; new ones are learned only from fully ACCEPTED
+  punches with a confident match (0.15–0.42) that is also within 0.5 of the original.
+- Face-id model: full 68-point landmarks (tiny only as a download fallback), detector input 416, warmed
+  up right after loading. Same settings in index/manager/admin so references and punches line up.
 
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —

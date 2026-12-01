@@ -272,6 +272,8 @@ const Live = (() => {
   };
   let landmarker = null, loading = null;
   let faceApiLoading = null;
+  let LM_TINY = false;   // true only if the full landmark model failed to load
+  const FACE_INPUT = 416;   // detector input size for identity checks (was 224: faster but misses detail in small/dim faces)
 
   // face-api.js (TinyFaceDetector + 68-point landmarks + 128-d recognition descriptor) — a separate model
   // from the MediaPipe one above: that one proves liveness (gestures), this one proves *identity* (whose face).
@@ -282,11 +284,21 @@ const Live = (() => {
         const s = document.createElement('script'); s.src = FACEAPI; s.onload = res; s.onerror = () => rej(new Error('Could not load face-id model'));
         document.head.appendChild(s);
       });
+      // Full 68-point landmark model (~350 KB) aligns the face more accurately than the tiny one, which makes
+      // the recognition descriptor more reliable. Falls back to the tiny model if the full one won't download.
       await Promise.all([
         faceapi.nets.tinyFaceDetector.loadFromUri(FACEAPI_MODELS),
-        faceapi.nets.faceLandmark68TinyNet.loadFromUri(FACEAPI_MODELS),
+        faceapi.nets.faceLandmark68Net.loadFromUri(FACEAPI_MODELS).catch(() => { LM_TINY = true; return faceapi.nets.faceLandmark68TinyNet.loadFromUri(FACEAPI_MODELS); }),
         faceapi.nets.faceRecognitionNet.loadFromUri(FACEAPI_MODELS)
       ]);
+      // First use of each model on the GPU takes seconds (shader compile). Do it now, while the employee is still
+      // reading the screen, instead of right after the head turn.
+      try {
+        const w = document.createElement('canvas'); w.width = w.height = 160; w.getContext('2d').fillRect(0, 0, 160, 160);
+        await faceapi.detectAllFaces(w, new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_INPUT }));
+        await (LM_TINY ? faceapi.nets.faceLandmark68TinyNet : faceapi.nets.faceLandmark68Net).detectLandmarks(w);
+        await faceapi.computeFaceDescriptor(w);
+      } catch (e) { /* warm-up is only an optimisation */ }
       return true;
     })().catch(e => { faceApiLoading = null; throw e; });
     return faceApiLoading;
@@ -294,8 +306,8 @@ const Live = (() => {
   // Returns a 128-float descriptor array for the single face in `video` right now, or null if 0 or >1 faces.
   async function descriptor(video) {
     await loadFaceId();
-    const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
-    const res = await faceapi.detectAllFaces(video, opts).withFaceLandmarks(true).withFaceDescriptors();
+    const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_INPUT, scoreThreshold: 0.5 });
+    const res = await faceapi.detectAllFaces(video, opts).withFaceLandmarks(LM_TINY).withFaceDescriptors();
     if (res.length !== 1) return null;
     return Array.from(res[0].descriptor);
   }
@@ -311,7 +323,7 @@ const Live = (() => {
   // failure the punch still goes through unenrolled (flagged for review) and tries again next time.
   async function enrollCapture(video, ui) {
     await Promise.all([load(), loadFaceId()]);
-    const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.6 });
+    const opts = new faceapi.TinyFaceDetectorOptions({ inputSize: FACE_INPUT, scoreThreshold: 0.6 });
     const frame = () => new Promise(r => requestAnimationFrame(() => {
       const ts = performance.now();
       try { r(scores(landmarker.detectForVideo(video, ts))); } catch (e) { r(null); }
@@ -329,7 +341,7 @@ const Live = (() => {
       if (steady < 4) continue;   // never settled this attempt — try again rather than accept a shaky capture
       const samples = []; let bad = false;
       for (let i = 0; i < 3 && !bad; i++) {
-        let res; try { res = await faceapi.detectAllFaces(video, opts).withFaceLandmarks(true).withFaceDescriptors(); } catch (e) { res = []; }
+        let res; try { res = await faceapi.detectAllFaces(video, opts).withFaceLandmarks(LM_TINY).withFaceDescriptors(); } catch (e) { res = []; }
         if (res.length !== 1 || res[0].detection.score < 0.7) { bad = true; break; }
         const rel = res[0].detection.box.width / video.videoWidth;
         if (rel < 0.18 || rel > 0.65) { bad = true; break; }

@@ -25,6 +25,14 @@ const SESSION_SECONDS = 6 * 60 * 60; // admin session length
 const FACE_DESC_LEN = 128;           // face-api.js faceRecognitionNet descriptor length
 const FACE_MATCH_THRESHOLD = 0.5;    // Euclidean distance below this = same person (face-api.js docs recommend ~0.5-0.6)
 const FACE_ENROLL_ROOT = 'BWC Face Enrollments';
+// Like a phone's face unlock, each person keeps several reference faces (up to FACE_MAX_TEMPLATES) and a punch
+// is matched against the closest one. The first reference (from enrollment) is kept forever as an anchor; the
+// rest are learned from punches that passed everything (live check + face + GPS) with a confident match
+// (≤ FACE_LEARN_MAX). That keeps up with beards, glasses, lighting and different phones without letting
+// a weak match slowly drift the template towards someone else.
+const FACE_MAX_TEMPLATES = 5;
+const FACE_LEARN_MAX = 0.42;         // only learn from a confident match (stricter than FACE_MATCH_THRESHOLD)
+const FACE_LEARN_MIN = 0.15;         // closer than this to an existing reference adds nothing new — skip it
 
 const SHEETS = {
   Stores:    ['code', 'name', 'lat', 'lng', 'radiusM', 'active', 'updatedAt', 'updatedBy', 'capturedBy', 'capturedAt', 'outsideId', 'insideId', 'locked'],
@@ -103,14 +111,19 @@ function punch_(p) {
   // A failed face match used to throw here, so nothing was recorded and the employee could retry for 30+
   // minutes. Now it never blocks: the punch is recorded at the real time and FLAGGED with the match score,
   // and HR compares the selfie with the photo on file in the Review tab.
-  let faceReason = '', autoEnrollDescriptor = null;
+  let faceReason = '', autoEnrollDescriptor = null, learnDescriptor = null;
   const fd = p.faceDescriptor;
   const fdValid = Array.isArray(fd) && fd.length === FACE_DESC_LEN && fd.every(x => typeof x === 'number' && isFinite(x));
   if (emp.faceDescriptor) {
     if (!fdValid) faceReason = 'Face not checked — compare selfie with photo on file';
     else {
-      const dist = euclid_(JSON.parse(emp.faceDescriptor), fd);
-      if (dist > FACE_MATCH_THRESHOLD) faceReason = 'Face did not match photo on file (score ' + dist.toFixed(2) + ', needs ≤ ' + FACE_MATCH_THRESHOLD + ')';
+      const tpl = faceTemplates_(emp.faceDescriptor);
+      const dist = tpl.length ? Math.min.apply(null, tpl.map(t => euclid_(t, fd))) : Infinity;
+      // Learn only from a confident match that is ALSO close to the original enrollment (tpl[0]) — stops a chain
+      // of small steps from slowly drifting the references away from the real person.
+      if (dist >= FACE_LEARN_MIN && dist <= FACE_LEARN_MAX && live.ok && euclid_(tpl[0], fd) <= FACE_MATCH_THRESHOLD) learnDescriptor = fd;
+      if (!tpl.length) faceReason = 'Face not checked — stored face data unreadable, re-enroll this employee';
+      else if (dist > FACE_MATCH_THRESHOLD) faceReason = 'Face did not match photo on file (score ' + dist.toFixed(2) + ', needs ≤ ' + FACE_MATCH_THRESHOLD + ')';
       else if (!live.ok) faceReason = 'Face matches photo on file (score ' + dist.toFixed(2) + ')';
     }
   } else if (fdValid && live.ok) {
@@ -201,10 +214,21 @@ function punch_(p) {
       const emps = rows_('Employees'); const ei = emps.findIndex(r => r.id === emp.id);
       // re-check faceDescriptor is still empty: guards against two near-simultaneous first punches both enrolling
       if (ei >= 0 && !emps[ei].faceDescriptor) {
-        updateObj_('Employees', ei, { faceDescriptor: JSON.stringify(autoEnrollDescriptor), faceEnrolledAt: iso_(when), faceEnrolledBy: emp.id + ' (self, first punch)', faceSelfieId: selfieId });
+        updateObj_('Employees', ei, { faceDescriptor: JSON.stringify([roundDesc_(autoEnrollDescriptor)]), faceEnrolledAt: iso_(when), faceEnrolledBy: emp.id + ' (self, first punch)', faceSelfieId: selfieId });
         audit_(emp.id, 'enrollFace', emp.id + ' ' + emp.name + ' (auto-enrolled on first punch)');
       }
     } catch (err) { /* if this fails, faceDescriptor stays empty and the next punch retries the enrollment */ }
+  }
+  if (learnDescriptor && result.status === 'ACCEPTED') {
+    try {
+      const emps = rows_('Employees'); const ei = emps.findIndex(r => r.id === emp.id);
+      // Re-read: the stored references may have been reset or re-enrolled since this punch started.
+      const cur = ei >= 0 ? faceTemplates_(emps[ei].faceDescriptor) : [];
+      if (cur.length && Math.min.apply(null, cur.map(t => euclid_(t, learnDescriptor))) >= FACE_LEARN_MIN) {
+        const next = [cur[0]].concat(cur.slice(1).concat([roundDesc_(learnDescriptor)]).slice(-(FACE_MAX_TEMPLATES - 1)));
+        updateObj_('Employees', ei, { faceDescriptor: JSON.stringify(next) });
+      }
+    } catch (err) { /* learning is a bonus — never let it affect the punch */ }
   }
   return result;
 }
@@ -319,6 +343,14 @@ function judgeLiveness_(l, ch) {
   if (done.join() !== ch.steps.join()) return { ok: false, reason: 'Liveness gestures not completed', summary };
   return { ok: true, reason: '', summary };
 }
+// Stored face data is either one descriptor (older rows, manager/admin enrollment) or a list of them.
+function faceTemplates_(raw) {
+  let t; try { t = JSON.parse(raw); } catch (e) { return []; }
+  if (!Array.isArray(t) || !t.length) return [];
+  if (typeof t[0] === 'number') t = [t];
+  return t.filter(d => Array.isArray(d) && d.length === FACE_DESC_LEN && d.every(x => typeof x === 'number' && isFinite(x)));
+}
+function roundDesc_(d) { return d.map(x => Math.round(x * 1e5) / 1e5); }   // keeps 5 references well inside a sheet cell
 function bytesHash_(bytes) {
   return 'x' + Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes).map(b => ('0' + (b & 255).toString(16)).slice(-2)).join('').slice(0, 40);
 }
