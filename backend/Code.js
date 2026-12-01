@@ -14,7 +14,7 @@ const TZ = 'Asia/Kolkata';
 const SELFIE_ROOT = 'BWC Attendance Selfies';
 const CAPTURE_ROOT = 'BWC Store Captures';
 const PETTYCASH_ROOT = 'BWC Petty Cash Invoices';
-const CHALLENGE_SECONDS = 600;           // liveness challenge must be used within 10 min
+const CHALLENGE_SECONDS = 1800;          // liveness challenge must be used within 30 min (retries + photo fallback happen on one challenge)
 const GESTURES = ['BLINK', 'SMILE', 'OPEN_MOUTH', 'TURN_HEAD'];
 const VIRTUAL_CAM = /virtual|obs|manycam|droidcam|snap camera|epoccam|iriun|xsplit|splitcam|camtwist|ivcam|e2esoft/i;
 const OPEN_SHIFT_MAX_H = 24;         // an IN older than this can no longer be closed by an OUT (June data has 21 h double shifts)
@@ -100,15 +100,21 @@ function punch_(p) {
   // Face identity: must match the one reference photo enrolled for this WAFF ID (not just "a live face").
   // No reference yet → this live, liveness-checked face becomes the reference (self-enroll on first punch),
   // and the punch is still flagged below so an admin can spot-check the enrollment in the review queue.
+  // A failed face match used to throw here, so nothing was recorded and the employee could retry for 30+
+  // minutes. Now it never blocks: the punch is recorded at the real time and FLAGGED with the match score,
+  // and HR compares the selfie with the photo on file in the Review tab.
   let faceReason = '', autoEnrollDescriptor = null;
   const fd = p.faceDescriptor;
   const fdValid = Array.isArray(fd) && fd.length === FACE_DESC_LEN && fd.every(x => typeof x === 'number' && isFinite(x));
   if (emp.faceDescriptor) {
-    if (!fdValid) throw new Error('Face identity check did not run — please try again');
-    const dist = euclid_(JSON.parse(emp.faceDescriptor), fd);
-    if (dist > FACE_MATCH_THRESHOLD) throw new Error('This face does not match the photo on file for ' + emp.id + '. If this is really you, ask your manager to re-enroll your photo.');
-  } else if (fdValid) {
-    autoEnrollDescriptor = fd;
+    if (!fdValid) faceReason = 'Face not checked — compare selfie with photo on file';
+    else {
+      const dist = euclid_(JSON.parse(emp.faceDescriptor), fd);
+      if (dist > FACE_MATCH_THRESHOLD) faceReason = 'Face did not match photo on file (score ' + dist.toFixed(2) + ', needs ≤ ' + FACE_MATCH_THRESHOLD + ')';
+      else if (!live.ok) faceReason = 'Face matches photo on file (score ' + dist.toFixed(2) + ')';
+    }
+  } else if (fdValid && live.ok) {
+    autoEnrollDescriptor = fd;   // only a punch that passed the live check may become the reference photo
     faceReason = 'Face auto-enrolled on first punch — review photo';
   } else {
     faceReason = 'No reference photo enrolled for this employee yet';
@@ -282,9 +288,12 @@ function folder_(parent, name) {
 // The server picks 2 random gestures in a random order and remembers them for 10 minutes. The phone must perform them on the
 // live camera (face-landmark detection in the browser) and send back what it saw. A printed photo, a photo of a screen or an
 // uploaded picture cannot blink / smile / turn on demand in the requested order, and each challenge can be used only once.
+// Staff punches ask for ONE easy gesture (turn your head to either side): smile and open-mouth were
+// missed for many people, and two steps doubled the chance of failing. Store captures keep 2 random gestures.
 function issueChallenge_(empId, purpose) {
   const pool = GESTURES.slice(); const steps = [];
-  while (steps.length < 2) steps.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+  if (purpose === 'punch') steps.push('TURN_HEAD');
+  else while (steps.length < 2) steps.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
   const nonce = Utilities.getUuid();
   CacheService.getScriptCache().put('ch_' + nonce, JSON.stringify({ empId, purpose, steps, t: Date.now() }), CHALLENGE_SECONDS);
   return { nonce, steps };
@@ -302,7 +311,10 @@ function judgeLiveness_(l, ch) {
   const done = (l.steps || []).filter(s => s && s.passed).map(s => s.gesture);
   const summary = JSON.stringify({ method: l.method || 'none', asked: ch.steps, done, faces: l.maxFaces, cam: String(l.cameraLabel || '').slice(0, 60), ms: l.durationMs }).slice(0, 500);
   if (VIRTUAL_CAM.test(String(l.cameraLabel || ''))) return { ok: false, hardBlock: true, reason: 'Virtual camera software is not allowed', summary };
-  if (l.method !== 'facemesh') return { ok: false, hardBlock: true, reason: 'Face check could not run (model did not load) — move to better Wi-Fi/network and try again', summary };
+  // 'fallback' = the employee could not pass the live check after 2 tries (or the face model would not load) and
+  // punched with a time + GPS-stamped photo instead. Recorded and FLAGGED for HR, never refused.
+  if (l.method === 'fallback') return { ok: false, reason: 'Photo punch — live face check not passed (' + String(l.error || 'gesture not detected').slice(0, 80) + ')', summary };
+  if (l.method !== 'facemesh') return { ok: false, reason: 'Face check could not run on this phone (model did not load)', summary };
   if (Number(l.maxFaces) > 1) return { ok: false, reason: 'More than one face in view', summary };
   if (done.join() !== ch.steps.join()) return { ok: false, reason: 'Liveness gestures not completed', summary };
   return { ok: true, reason: '', summary };
@@ -714,7 +726,7 @@ function getSelfie_(p) {
   auth_(p, true);
   const f = DriveApp.getFileById(p.selfieId);
   let ok = false, parents = f.getParents();
-  while (parents.hasNext()) { const a = parents.next(); const gp = a.getParents(); const names = [a.getName()]; while (gp.hasNext()) names.push(gp.next().getName()); if (names.indexOf(SELFIE_ROOT) >= 0 || names.indexOf(CAPTURE_ROOT) >= 0 || names.indexOf(PETTYCASH_ROOT) >= 0) ok = true; }
+  while (parents.hasNext()) { const a = parents.next(); const gp = a.getParents(); const names = [a.getName()]; while (gp.hasNext()) names.push(gp.next().getName()); if (names.indexOf(SELFIE_ROOT) >= 0 || names.indexOf(CAPTURE_ROOT) >= 0 || names.indexOf(PETTYCASH_ROOT) >= 0 || names.indexOf(FACE_ENROLL_ROOT) >= 0) ok = true; }
   if (!ok) throw new Error('Not an attendance photo');
   return { ok: true, dataUrl: 'data:image/jpeg;base64,' + Utilities.base64Encode(f.getBlob().getBytes()) };
 }

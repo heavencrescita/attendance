@@ -116,11 +116,12 @@ textarea{width:100%;font-size:16px;padding:10px 12px;border:2px solid var(--line
     <div class="gps"><span class="dot wait" id="gdot"></span><span id="gtxt">Getting your location… · இருப்பிடம் கண்டறியப்படுகிறது</span></div>
     <button class="g hide" id="b-camRetry" onclick="camRetries=0;startCam()">Restart camera<small>கேமராவை மீண்டும் தொடங்கு</small></button>
     <button class="k" id="b-punch" disabled onclick="startCheck()"></button>
+    <button class="y hide" id="b-photo" onclick="photoPunch()">Still not working? Punch with a photo<small>புகைப்படத்துடன் பதிவு செய்யவும் — HR சரிபார்ப்பார்</small></button>
     <button class="g" onclick="logout()">Cancel<small>ரத்து செய்</small></button>
     <div class="err" id="e-punch"></div>
   </div>
   <div class="card shc hide" id="shiftCard"></div>
-  <p class="foot">You will be asked to do 2 quick actions on camera (blink, smile…). Photos from the gallery cannot be used.<br>கேமராவில் 2 செயல்களைச் செய்யச் சொல்லப்படும்.</p>
+  <p class="foot">You will be asked to turn your head to one side on camera. Photos from the gallery cannot be used.<br>கேமராவில் தலையை ஒரு பக்கம் திருப்பச் சொல்லப்படும்.</p>
 </section>
 
 <section id="s-result" class="hide">
@@ -140,8 +141,9 @@ textarea{width:100%;font-size:16px;padding:10px 12px;border:2px solid var(--line
 // BWC live-capture checks (shared by the staff punch page and the manager store-capture page)
 //  • Live camera only — there is no file picker anywhere, so gallery / downloaded images cannot be used.
 //  • Virtual-camera apps (OBS, ManyCam, DroidCam…) are refused by their device label.
-//  • Random gestures: the server picks 2 of BLINK / SMILE / OPEN_MOUTH / TURN_HEAD in a random order; MediaPipe face
-//    landmarks in the browser confirm each one live. A printed photo or a picture on another phone cannot do them on cue.
+//  • Gestures: the server picks them (staff punches: one head turn to either side; store captures: 2 of BLINK / SMILE /
+//    OPEN_MOUTH / TURN_HEAD); MediaPipe face landmarks in the browser confirm each one live. A printed photo cannot do them.
+//  • If the live check fails twice, the employee can punch with a time + GPS-stamped photo, flagged for HR review.
 //  • Frozen-feed check for shop photos: 3 frames 250 ms apart must show natural sensor noise / hand movement.
 const Live = (() => {
   const VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
@@ -153,7 +155,7 @@ const Live = (() => {
     BLINK: ['Blink your eyes', 'கண்களை சிமிட்டவும்'],
     SMILE: ['Give a big smile', 'புன்னகைக்கவும்'],
     OPEN_MOUTH: ['Open your mouth wide', 'வாயைத் திறக்கவும்'],
-    TURN_HEAD: ['Turn your head to one side', 'தலையை ஒரு பக்கம் திருப்பவும்']
+    TURN_HEAD: ['Slowly turn your head to the left or right', 'தலையை மெதுவாக இடது அல்லது வலது பக்கம் திருப்பவும்']
   };
   let landmarker = null, loading = null;
   let faceApiLoading = null;
@@ -305,8 +307,9 @@ const Live = (() => {
   // per-gesture state machines: must go from neutral → action (so a still face can never pass)
   function detector(g) {
     let armed = false;
-    const neutral = { BLINK: s => s.blink < 0.25, SMILE: s => s.smile < 0.3, OPEN_MOUTH: s => s.jaw < 0.15, TURN_HEAD: s => s.yaw < 0.08 }[g];
-    const active = { BLINK: s => s.blink > 0.55, SMILE: s => s.smile > 0.6, OPEN_MOUTH: s => s.jaw > 0.45, TURN_HEAD: s => s.yaw > 0.2 }[g];
+    // Eased on 2026-12-01: many staff could not reach the old smile / open-mouth / turn levels on cue.
+    const neutral = { BLINK: s => s.blink < 0.3, SMILE: s => s.smile < 0.35, OPEN_MOUTH: s => s.jaw < 0.2, TURN_HEAD: s => s.yaw < 0.1 }[g];
+    const active = { BLINK: s => s.blink > 0.45, SMILE: s => s.smile > 0.45, OPEN_MOUTH: s => s.jaw > 0.3, TURN_HEAD: s => s.yaw > 0.14 }[g];
     return s => { if (neutral(s)) armed = true; return armed && active(s); };
   }
 
@@ -323,9 +326,9 @@ const Live = (() => {
     // neutral frame first (one face, centred, close enough)
     ui.prompt('Look at the camera', 'கேமராவைப் பார்க்கவும்', 0);
     let ok = false, blackChecked = false; const tn = Date.now();
-    while (Date.now() - tn < 8000) {
+    while (Date.now() - tn < 10000) {
       const s = await frame(); if (!s) continue; out.maxFaces = Math.max(out.maxFaces, s.faces);
-      ui.face(s.faces); if (s.faces === 1 && s.size > 0.18 && s.blink < 0.3 && s.yaw < 0.1) { ok = true; break; }
+      ui.face(s.faces); if (s.faces === 1 && s.size > 0.12 && s.yaw < 0.12) { ok = true; break; }
       // A feed that dies mid-check (rare, but possible without a 'ended' event) looks identical to
       // "no face found" otherwise — check once, ~2s in, so it gets its own honest error, not a 6s wait for a generic one.
       if (!blackChecked && Date.now() - tn > 2000) { blackChecked = true; if (isBlack(video)) { out.durationMs = Date.now() - t0; out.error = 'BLACK_FEED'; return out; } }
@@ -335,7 +338,7 @@ const Live = (() => {
     for (let i = 0; i < steps.length; i++) {
       const g = steps[i], hit = detector(g), ts = Date.now(); let passed = false;
       ui.prompt(TEXT[g][0], TEXT[g][1], i + 1);
-      while (Date.now() - ts < 9000) { const s = await frame(); if (!s) continue; out.maxFaces = Math.max(out.maxFaces, s.faces); ui.face(s.faces);
+      while (Date.now() - ts < 12000) { const s = await frame(); if (!s) continue; out.maxFaces = Math.max(out.maxFaces, s.faces); ui.face(s.faces);
         if (s.faces === 1 && hit(s)) { passed = true; break; } }
       out.steps.push({ gesture: g, passed, ms: Date.now() - ts });
       if (!passed) break;
@@ -517,6 +520,7 @@ async function login() {
   try {
     const st = await api({ action: 'staffStatus', id, pin });
     S = { id: st.id, pin, name: st.name, next: st.next, ch: st.challenge, best: null, gpsError: '', missed: st.missedPunch || null, hasFace: !!st.hasFace };
+    S.fails = 0; $('b-photo').classList.add('hide'); $('b-photo').disabled = false; $('b-photo').innerHTML = 'Still not working? Punch with a photo<small>புகைப்படத்துடன் பதிவு செய்யவும் — HR சரிபார்ப்பார்</small>';
     $('hello').textContent = 'Hi ' + st.name.split(' ')[0] + ' 👋';
     $('state').innerHTML = st.next === 'OUT'
       ? `You punched <b>IN</b> at <b>${fmtTime(st.openSince)}</b> on ${fmtDay(st.openSince)}. Tapping below will record <b>Punch OUT</b> now.<br><span class="muted">${fmtTime(st.openSince)} முதல் பணியில் உள்ளீர்கள் · கீழே அழுத்தினால் Punch OUT பதிவாகும்</span>`
@@ -602,18 +606,31 @@ function ui() {
   };
 }
 
+// Failed live checks in this login. After FAIL_LIMIT the "Punch with a photo" button appears, so nobody is
+// stuck retrying for half an hour: the punch is saved at the real time with a stamped photo + GPS, FLAGGED for HR.
+const FAIL_LIMIT = 2;
+function checkFailed(msg, opts) {
+  S.fails = (S.fails || 0) + 1; S.lastFail = msg;
+  $('b-punch').disabled = false; $('b-punch').innerHTML = 'Try the face check again<small>மீண்டும் முயற்சிக்கவும்</small>';
+  if (S.fails >= FAIL_LIMIT || (opts && opts.offerPhotoNow)) $('b-photo').classList.remove('hide');
+  err('e-punch', msg + (S.fails >= FAIL_LIMIT ? ' — or tap “Punch with a photo” below and HR will check it.' : '') + ' · மீண்டும் முயற்சிக்கவும்');
+}
+
 async function startCheck() {
   const myGen = gen;   // if logout() runs before this resolves, a stale continuation must not touch S, the DOM, or send a punch
-  err('e-punch'); $('b-punch').disabled = true; $('b-punch').innerHTML = 'Follow the instructions on camera<small>திரையில் உள்ள அறிவுறுத்தல்களைப் பின்பற்றவும்</small>';
+  err('e-punch'); $('b-punch').disabled = true; $('b-photo').disabled = true;
+  $('b-punch').innerHTML = 'Follow the instructions on camera<small>திரையில் உள்ள அறிவுறுத்தல்களைப் பின்பற்றவும்</small>';
   let live;
   try {
     live = await Live.challenge($('video'), S.ch.steps, ui());
-  } catch (e) {   // face model could not load (very old phone / no network to the model) — server will refuse this punch outright
+  } catch (e) {   // face model could not load (very old phone / no network to the model) — offer the photo punch straight away
     live = { method: 'unavailable', error: String(e.message || e), cameraLabel: cam ? cam.label : '' };
     if (myGen === gen) reportFaceFailure('MODEL_UNAVAILABLE', { message: live.error });
   }
   if (myGen !== gen) return;   // employee cancelled/logged out mid-check — stop here, don't touch the new session
-  $('prompt').style.display = 'none';
+  $('prompt').style.display = 'none'; $('b-photo').disabled = false;
+  S.lastLive = live;
+  if (live.method === 'unavailable') return checkFailed('The face check could not start on this phone (slow network?)', { offerPhotoNow: true });
   if (live.method === 'facemesh' && live.error === 'BLACK_FEED') {
     // Stream died mid-check without firing 'ended' — restart the camera itself rather than blaming the employee's face.
     reportFaceFailure('BLACK_FEED_MIDCHECK', live);
@@ -621,25 +638,27 @@ async function startCheck() {
     $('b-punch').disabled = false; $('b-punch').innerHTML = 'Try again<small>மீண்டும் முயற்சிக்கவும்</small>';
     return err('e-punch', 'Camera feed stopped during the check — restarting the camera · கேமரா மீண்டும் தொடங்குகிறது');
   }
-  if (live.method === 'facemesh' && !live.passed) {
+  if (!live.passed) {
     reportFaceFailure('LIVENESS_FAILED', live);
-    $('b-punch').disabled = false; $('b-punch').innerHTML = 'Try the face check again<small>மீண்டும் முயற்சிக்கவும்</small>';
-    return err('e-punch', (live.error || 'The actions were not detected. Keep only your face in the oval, in good light, and do each action clearly.') + ' · மீண்டும் முயற்சிக்கவும்');
+    return checkFailed(live.error || 'The head turn was not detected. Keep your face in the oval, in good light, and turn slowly to one side');
   }
   let faceDescriptor = null;
-  if (live.method === 'facemesh' && live.passed && S.hasFace) {
-    // Already has a reference photo on file — fast single-shot capture for matching, as before.
+  if (S.hasFace) {
+    // Already has a reference photo on file — capture a frontal shot for matching. A mismatch no longer blocks:
+    // the server records the punch and flags it for HR with the match score.
     $('b-punch').innerHTML = 'Checking it’s you… <small>முக அடையாளச் சரிபார்ப்பு</small>';
-    for (let i = 0; i < 5 && !faceDescriptor; i++) {
+    ui().prompt('Now look straight at the camera', 'இப்போது நேராகக் கேமராவைப் பாருங்கள்', 0);
+    for (let i = 0; i < 10 && !faceDescriptor && myGen === gen; i++) {
       faceDescriptor = await Live.descriptor($('video')).catch(() => null);
-      if (!faceDescriptor) await new Promise(r => setTimeout(r, 200));
+      if (!faceDescriptor) await new Promise(r => setTimeout(r, 250));
     }
+    $('prompt').style.display = 'none';
+    if (myGen !== gen) return;
     if (!faceDescriptor) {
       reportFaceFailure('FACE_MATCH_FAILED', live);
-      $('b-punch').disabled = false; $('b-punch').innerHTML = 'Try the face check again<small>மீண்டும் முயற்சிக்கவும்</small>';
-      return err('e-punch', 'Could not get a clear face match — keep only your face in the oval, in good light · மீண்டும் முயற்சிக்கவும்');
+      return checkFailed('Could not see your face clearly — look straight at the camera, in good light');
     }
-  } else if (live.method === 'facemesh' && live.passed && !S.hasFace) {
+  } else {
     // No reference photo yet — this capture becomes it, so hold it to a much higher bar (steady, frontal,
     // confidence-checked, averaged over 3 samples). If it doesn't settle, don't block the punch over it —
     // go through unenrolled and flagged for review; enrollment simply retries on the next punch.
@@ -648,9 +667,41 @@ async function startCheck() {
     $('prompt').style.display = 'none';
     if (ec.ok) faceDescriptor = ec.descriptor;
   }
-  if (myGen !== gen) return;   // backstop: covers the descriptor-capture and enroll-capture paths above too — never submit a punch (or a fresh face enrollment) built from a cancelled/logged-out session
+  if (myGen !== gen) return;   // backstop: never submit a punch (or a fresh face enrollment) built from a cancelled/logged-out session
   const selfie = live.strip || Live.jpeg(Live.grab($('video'), 480, true), 0.72);
   delete live.strip;
+  await sendPunch(myGen, live, selfie, faceDescriptor);
+}
+
+// Fallback after failed live checks: a fresh camera frame stamped with name, time and GPS, sent as a normal
+// punch with liveness method 'fallback'. The server records it at the real time and FLAGS it for HR review.
+async function photoPunch() {
+  const myGen = gen;
+  if (!S.cam || Live.isBlack($('video'))) return err('e-punch', 'The camera is not showing a picture — tap Restart camera first · கேமராவை மீண்டும் தொடங்கவும்');
+  err('e-punch'); $('b-punch').disabled = true; $('b-photo').disabled = true;
+  $('b-photo').innerHTML = 'Taking your photo… <small>புகைப்படம் எடுக்கப்படுகிறது</small>';
+  const prev = S.lastLive || {};
+  const live = { method: 'fallback', error: String(S.lastFail || 'face check not passed').slice(0, 120), steps: prev.steps || [],
+    maxFaces: prev.maxFaces != null ? prev.maxFaces : null, durationMs: prev.durationMs || null, cameraLabel: cam ? cam.label : '' };
+  // Best effort: a face-match score helps HR decide faster. Never waits more than ~2.5s for it.
+  let faceDescriptor = null;
+  if (S.hasFace) faceDescriptor = await Promise.race([Live.descriptor($('video')).catch(() => null), new Promise(r => setTimeout(() => r(null), 2500))]);
+  if (myGen !== gen) return;
+  const selfie = Live.jpeg(stampPhoto(Live.grab($('video'), 480, true)), 0.72);
+  await sendPunch(myGen, live, selfie, faceDescriptor);
+}
+function stampPhoto(c) {
+  const g = c.getContext('2d'), w = c.width, h = c.height, b = S.best;
+  g.setTransform(1, 0, 0, 1, 0, 0);   // grab() leaves a mirror transform on the context — reset it or the text comes out backwards
+  const when = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const where = b ? `${b.lat.toFixed(5)}, ${b.lng.toFixed(5)}  ±${Math.round(b.accuracy)} m` : 'No GPS: ' + (S.gpsError || 'not shared');
+  g.fillStyle = 'rgba(0,0,0,.6)'; g.fillRect(0, h - 44, w, 44);
+  g.fillStyle = '#fff200'; g.font = 'bold 14px sans-serif'; g.fillText(`BWC photo punch · ${S.id} ${S.name || ''}`.slice(0, 60), 8, h - 26);
+  g.fillStyle = '#fff'; g.font = '13px sans-serif'; g.fillText(`${when} IST · ${where}`, 8, h - 9);
+  return c;
+}
+
+async function sendPunch(myGen, live, selfie, faceDescriptor) {
   $('b-punch').innerHTML = 'Saving… <small>சேமிக்கப்படுகிறது</small>';
   const best = S.best; const myId = S.id, myPin = S.pin, myNonce = S.ch.nonce; stopDevices();
   const punchBody = { action: 'punch', id: myId, pin: myPin, nonce: myNonce, liveness: live, selfie, faceDescriptor,
@@ -674,6 +725,7 @@ async function startCheck() {
   } catch (e) {
     if (myGen !== gen) return;   // the employee already logged out while this punch was in flight — the new session's screen isn't this error's to show
     err('e-punch', 'Not saved: ' + e.message.replace(/^LOCK_BUSY:\s*/, '') + ' · பதிவு ஆகவில்லை');
+    $('b-photo').classList.add('hide');
     $('b-punch').innerHTML = 'Log in again<small>மீண்டும் உள்நுழையவும்</small>'; $('b-punch').disabled = false; $('b-punch').onclick = logout;
   }
 }
@@ -697,7 +749,7 @@ function logout() {
   gen++;   // invalidate any startCheck() still in flight for the employee who was just logged out
   stopDevices(); clearInterval(autoTimer); S = {}; SH.list = []; $('shiftCard').classList.add('hide'); $('shiftCard').innerHTML = ''; $('shnote').classList.add('hide');
   $('wid').value = ''; $('pin').value = ''; err('e-login'); err('e-punch'); $('video').srcObject = null; $('prompt').style.display = 'none';
-  $('b-punch').onclick = startCheck;
+  $('b-punch').onclick = startCheck; $('b-photo').classList.add('hide');
   show('s-login');
 }
 $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });

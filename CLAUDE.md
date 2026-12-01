@@ -23,6 +23,18 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
 5. Current production version: **33**, deployed 2026-12-01 (the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
+6. Pushing `main` publishes the pages on GitHub Pages at once. When a change spans both, deploy the
+   backend first, then push the pages.
+
+## Face check (staff punch) — since 2026-12-01
+- One gesture only: turn the head to either side (`TURN_HEAD`). Store captures (manager.html) still get 2
+  random gestures. Thresholds were eased in `index.html` `detector()`.
+- A face mismatch or missing face data never blocks a punch any more: it's recorded and FLAGGED with
+  the match score. After 2 failed live checks (or if the face model won't load) the punch page offers
+  "Punch with a photo": a time + GPS-stamped photo, liveness method `fallback`, always FLAGGED for HR.
+- Only a punch that passed the live check can auto-enroll the reference photo.
+- Admin Review cards show the photo on file next to the punch selfie.
+
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
   use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side

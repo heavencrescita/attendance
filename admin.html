@@ -1008,7 +1008,8 @@ function flags() {
     <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))">
     ${D.flagged.map(p => { const e = D.emp[p.empId] || { name: p.name };
       return `<div class="card"><div class="flag">
-        <div class="selfie" id="sf_${p.punchId}" onclick="thumb('${p.punchId}','${p.selfieId}')">${p.selfieId ? 'Tap to load selfie' : 'No selfie'}</div>
+        <div><div class="selfie" id="sf_${p.punchId}" onclick="thumb('${p.punchId}','${p.selfieId}')">${p.selfieId ? 'Tap to load selfie' : 'No selfie'}</div>
+          ${e.faceSelfieId ? `<div class="muted" style="font-size:11px;margin:6px 0 2px">Photo on file</div><div class="selfie" id="sf_ref_${p.punchId}" onclick="thumb('ref_${p.punchId}','${e.faceSelfieId}')">Tap to load photo on file</div>` : ''}</div>
         <div><div class="row"><b>${esc(e.name)}</b><span class="muted">${p.empId}</span></div>
           <div class="muted" style="margin-top:4px">${p.type} · ${fmtDT_(p.time)}</div>
           <div style="margin-top:6px"><span class="tag t-warn">${esc(p.reason)}</span></div>
@@ -1038,7 +1039,7 @@ function flags() {
     </tbody></table>
     <button class="btn" style="margin-top:12px" onclick="manualDialog('','IN','')">+ Add a manual punch</button></div>`;
 }
-function liveTxt(s) { try { const l = JSON.parse(s); return (l.method === 'facemesh' ? 'asked ' + l.asked.join(' → ') + ', did ' + (l.done.join(' → ') || 'nothing') : 'not available on this phone') + (l.faces > 1 ? ', ' + l.faces + ' faces' : ''); } catch (e) { return s; } }
+function liveTxt(s) { try { const l = JSON.parse(s); if (l.method === 'fallback') return 'not passed after retries — photo punch (stamped with time + GPS)' + (l.done && l.done.length ? '' : ', asked ' + (l.asked || []).join(' → ')); return (l.method === 'facemesh' ? 'asked ' + l.asked.join(' → ') + ', did ' + (l.done.join(' → ') || 'nothing') : 'not available on this phone') + (l.faces > 1 ? ', ' + l.faces + ' faces' : ''); } catch (e) { return s; } }
 async function thumb(pid, sid) { if (!sid) return; const el = $('#sf_' + pid); el.textContent = 'Loading…'; try { el.innerHTML = `<img src="${await loadSelfie(sid)}">`; } catch (e) { el.textContent = e.message; } }
 function review(id, d) { act({ action: 'reviewPunch', punchId: id, decision: d }, d === 'approve' ? 'Approved' : 'Rejected'); }
 function manualDialog(empId, type, ref) {
