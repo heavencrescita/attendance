@@ -209,3 +209,83 @@ function correctionRepair_(apply) {
     Logger.log((apply ? 'APPLIED: ' : 'PREVIEW: ') + changed + ' punches across ' + out.filter(r => !String(r[6]).startsWith('SKIPPED')).length + ' requests · hours ' + hrsBefore.toFixed(1) + ' → ' + hrsAfter.toFixed(1) + ' · skipped (would lose hours): ' + dropped);
   } finally { lock.releaseLock(); }
 }
+
+
+/* ============================== CLEAN-UP: manual punches that duplicate saved ones ==============================
+ * HR often re-added punches the app had already saved ("punched but app missed"). Two INs then two OUTs split one
+ * shift into a "Missing OUT" + "OUT without IN" pair and only the inner manual pair was paid. A group is
+ * consecutive same-type punches of one employee (no opposite-type punch between), each within 60 min of the
+ * previous one, that includes a MANUAL punch:
+ *   - if the group has a punch the app saved (ACCEPTED / APPROVED), the MANUAL ones in it are removed;
+ *   - if it is all MANUAL, the most recently added one is kept;
+ *   - a group with a punch still waiting in Review (FLAGGED) is left for HR.
+ * "Removed" = status REJECTED with a note (approve it in Review to bring it back). Any group whose removal would
+ * LOWER that employee's hours around it is skipped and listed. Last 60 days. Idempotent.
+ *   previewDuplicateCleanup()  — changes nothing, fills the "Duplicate Punch Clean-up" tab
+ *   applyDuplicateCleanup()    — does exactly what the preview lists
+ */
+function previewDuplicateCleanup() { return duplicateCleanup_(false); }
+function applyDuplicateCleanup() { return duplicateCleanup_(true); }
+
+function duplicateCleanup_(apply) {
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const since = Date.now() - 60 * 864e5, G = 60 * 60000;
+    const all = rows_('Punches'), status = all.map(r => r.status);
+    const byEmp = {};
+    all.forEach((r, i) => { if (Number(r.epoch) >= since - 864e5 && r.status !== 'REJECTED') (byEmp[r.empId] = byEmp[r.empId] || []).push(i); });
+    const hm = t => String(t).slice(5, 16).replace('T', ' ');
+    const shiftsAround = (empId, lo, hi) => {
+      const ps = all.map((r, i) => Object.assign({}, r, { status: status[i] })).filter(r => r.empId === empId && Number(r.epoch) >= lo - 2 * 864e5 && Number(r.epoch) <= hi + 2 * 864e5);
+      return auditPair_(ps, AUDIT_COUNTED_).shifts.filter(s => Number(s.i.epoch) >= lo - 864e5 && Number(s.i.epoch) <= hi + 864e5);
+    };
+    const fmt = sh => sh.map(s => String(s.i.time).slice(5, 10) + ' ' + String(s.i.time).slice(11, 16) + '→' + String(s.o.time).slice(11, 16) + ' (' + s.h.toFixed(1) + ' h)').join(', ') || 'none';
+    const sum = sh => sh.reduce((t, s) => t + s.h, 0);
+    const out = []; let removed = 0, groups = 0, skipped = 0, gained = 0;
+    Object.keys(byEmp).forEach(empId => {
+      const idx = byEmp[empId].sort((a, b) => Number(all[a].epoch) - Number(all[b].epoch));
+      const grp = [];
+      idx.forEach(i => {
+        const cur = grp[grp.length - 1], prev = cur && cur[cur.length - 1];
+        if (prev !== undefined && all[prev].type === all[i].type && Number(all[i].epoch) - Number(all[prev].epoch) <= G) cur.push(i); else grp.push([i]);
+      });
+      grp.forEach(g => {
+        if (g.length < 2 || !g.some(i => all[i].status === 'MANUAL') || Number(all[g[0]].epoch) < since) return;
+        if (g.some(i => all[i].status === 'FLAGGED')) return;
+        const machine = g.filter(i => all[i].status === 'ACCEPTED' || all[i].status === 'APPROVED');
+        let drop = g.filter(i => all[i].status === 'MANUAL');
+        if (!machine.length) { const keepM = drop.slice().sort((a, b) => String(all[a].reviewedAt).localeCompare(String(all[b].reviewedAt)) || a - b).pop(); drop = drop.filter(i => i !== keepM); }
+        if (!drop.length) return;
+        const lo = Number(all[g[0]].epoch), hi = Number(all[g[g.length - 1]].epoch);
+        const before = shiftsAround(empId, lo, hi);
+        drop.forEach(i => { status[i] = 'REJECTED'; });
+        const after = shiftsAround(empId, lo, hi);
+        const desc = i => all[i].type + ' ' + hm(all[i].time) + ' ' + all[i].status + (all[i].reviewNote ? ' "' + String(all[i].reviewNote).slice(0, 30) + '"' : '');
+        const kept = g.filter(i => drop.indexOf(i) < 0).map(desc).join(', ');
+        if (sum(after) < sum(before) - 0.05) {
+          drop.forEach(i => { status[i] = all[i].status; }); skipped++;
+          out.push([empId, all[g[0]].name, kept, drop.map(desc).join(', '), sum(before).toFixed(2), fmt(before), sum(after).toFixed(2), fmt(after), 'SKIPPED: would lose hours — check by hand', '']);
+          return;
+        }
+        groups++; removed += drop.length; if (sum(after) > sum(before) + 0.05) gained++;
+        out.push([empId, all[g[0]].name, kept, drop.map(desc).join(', '), sum(before).toFixed(2), fmt(before), sum(after).toFixed(2), fmt(after),
+          sum(after) > sum(before) + 0.05 ? 'more hours' : 'same hours', apply ? 'APPLIED' : 'preview']);
+        if (apply) {
+          const when = iso_(new Date());
+          drop.forEach(i => updateObj_('Punches', i, { status: 'REJECTED', reviewedBy: 'cleanup', reviewedAt: when,
+            reviewNote: (all[i].reviewNote ? all[i].reviewNote + '; ' : '') + 'Duplicate of a punch already saved (was MANUAL ' + all[i].type + ')' }));
+        }
+      });
+    });
+    if (apply && removed) audit_('cleanup', 'applyDuplicateCleanup', removed + ' duplicate manual punches removed in ' + groups + ' groups');
+    const ss = ss_(); let sh = ss.getSheetByName('Duplicate Punch Clean-up');
+    if (!sh) sh = ss.insertSheet('Duplicate Punch Clean-up'); else sh.clear();
+    const head = [[(apply ? 'APPLIED ' : 'PREVIEW ') + iso_(new Date()) + (apply ? '' : ' — nothing changed. Run applyDuplicateCleanup to do this.'), '', '', '', '', '', '', '', '', ''],
+      ['', 'Duplicates to remove: ' + removed + ' in ' + groups + ' groups', 'Groups that gain hours: ' + gained + ' (the rest stay the same)', 'Skipped (would lose hours): ' + skipped, '', '', '', '', '', ''],
+      ['WAFF ID', 'Name', 'Kept', 'Removed', 'Hours before', 'Shifts before', 'Hours after', 'Shifts after', 'Change', 'State']];
+    const rowsOut = head.concat(out);
+    sh.getRange(1, 1, rowsOut.length, 10).setNumberFormat('@').setValues(rowsOut.map(r => r.map(v => String(v))));
+    sh.getRange(3, 1, 1, 10).setFontWeight('bold'); sh.setFrozenRows(3);
+    Logger.log((apply ? 'APPLIED: ' : 'PREVIEW: ') + removed + ' duplicate punches in ' + groups + ' groups · ' + gained + ' gain hours · skipped (would lose hours): ' + skipped);
+  } finally { lock.releaseLock(); }
+}

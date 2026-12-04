@@ -701,12 +701,37 @@ function addManualPunch_(p) {
   const t = new Date(p.time);   // "2026-10-09T18:30:00+05:30"
   if (isNaN(t.getTime())) throw new Error('Invalid time');
   if (!p.note) throw new Error('A reason is required for a manual punch');
+  const type = p.type === 'OUT' ? 'OUT' : 'IN';
+  // HR kept re-adding punches the app had already saved ("punched but app missed"), which split one shift into
+  // a "Missing OUT" + "OUT without IN" pair. Refuse a second punch of the same type close by.
+  const dup = nearbySameType_(emp.id, type, t.getTime());
+  if (dup) {
+    if (p.skipIfDuplicate) return { ok: true, skipped: dup.punchId };
+    throw new Error(emp.name + ' (' + emp.id + ') already has a punch ' + type + ' at ' + Utilities.formatDate(new Date(Number(dup.epoch)), TZ, 'dd MMM HH:mm') +
+      (dup.status === 'FLAGGED' ? ' waiting in Review — approve that one instead.' : dup.status === 'MANUAL' ? ' (added by hand earlier).' : ' saved by the app.') + ' Not added. If its time is wrong, use Edit on that punch.');
+  }
   const id = 'M' + Date.now().toString(36).toUpperCase() + Math.floor(Math.random() * 1296).toString(36).toUpperCase();   // suffix: a correction adds two in the same instant
-  appendObj_('Punches', { punchId: id, empId: emp.id, name: emp.name, type: p.type === 'OUT' ? 'OUT' : 'IN', time: iso_(t), epoch: t.getTime(),
+  appendObj_('Punches', { punchId: id, empId: emp.id, name: emp.name, type, time: iso_(t), epoch: t.getTime(),
     lat: '', lng: '', accuracyM: '', store: p.store || emp.branch, distanceM: '', status: 'MANUAL', reason: 'Added by ' + who.user,
     selfieId: '', pairedIn: '', device: '', reviewedBy: who.user, reviewedAt: iso_(new Date()), reviewNote: String(p.note) });
   audit_(who.user, 'manualPunch', emp.id + ' ' + p.type + ' ' + iso_(t) + ' — ' + p.note);
   return { ok: true };
+}
+
+// A live (not rejected) punch of the same type within DUP_MANUAL_MIN of `ep`, with no opposite-type punch between
+// them — i.e. one that adding another would only duplicate. Null if there is none.
+const DUP_MANUAL_MIN = 60;
+function nearbySameType_(empId, type, ep) {
+  const mine = rows_('Punches').filter(r => r.empId === empId && r.status !== 'REJECTED').sort((a, b) => Number(a.epoch) - Number(b.epoch));
+  let best = null;
+  mine.forEach(r => {
+    const e = Number(r.epoch);
+    if (r.type !== type || Math.abs(e - ep) > DUP_MANUAL_MIN * 60000) return;
+    const lo = Math.min(e, ep), hi = Math.max(e, ep);
+    if (mine.some(x => x.type !== type && Number(x.epoch) > lo && Number(x.epoch) < hi)) return;
+    if (!best || Math.abs(e - ep) < Math.abs(Number(best.epoch) - ep)) best = r;
+  });
+  return best;
 }
 
 // Retype or re-time an existing punch in place. Covers the case where a shift's real OUT got
@@ -1301,10 +1326,10 @@ function reviewRequest_(p) {
       if (q.kind === 'CORRECTION') supersedePunches_(q.empId, w.from, w.to, w.keep, 'Superseded by ' + q.kind + ' ' + q.requestId, who.user);
       if (q.kind === 'CORRECTION') {
         const note = 'Staff correction ' + q.requestId + ': ' + d.reason;
-        addManualPunch_({ token: p.token, empId: q.empId, type: 'IN', time: iso_(new Date(w.inEp)), note, store: p.store });
-        addManualPunch_({ token: p.token, empId: q.empId, type: 'OUT', time: iso_(new Date(w.outEp)), note, store: p.store });
+        addManualPunch_({ token: p.token, empId: q.empId, type: 'IN', time: iso_(new Date(w.inEp)), note, store: p.store, skipIfDuplicate: true });
+        addManualPunch_({ token: p.token, empId: q.empId, type: 'OUT', time: iso_(new Date(w.outEp)), note, store: p.store, skipIfDuplicate: true });
       } else {
-        addManualPunch_({ token: p.token, empId: q.empId, type: 'OUT', time: iso_(new Date(w.outEp)), note: 'Missed punch-out ' + q.requestId + ': ' + d.reason, store: p.store });
+        addManualPunch_({ token: p.token, empId: q.empId, type: 'OUT', time: iso_(new Date(w.outEp)), note: 'Missed punch-out ' + q.requestId + ': ' + d.reason, store: p.store, skipIfDuplicate: true });
       }
     } finally { lock.releaseLock(); }
   }
