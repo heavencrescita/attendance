@@ -96,6 +96,7 @@ function auditAttendance() {
         : live[0].status === 'MANUAL' ? 'next punch is MANUAL — HR already added it'
         : live[0].type === 'IN' && live[1] && live[1].type === 'OUT' ? 'next IN has its own OUT — likely a real short shift, or the evening was punched normally'
         : live[0].type === 'IN' ? 'next is an IN with no OUT — retry flip (repairable if within 2–18 h of the start and ≤ 60 days old)'
+        : live[0].type === 'OUT' ? 'next is the real OUT — retry flip (repairable if within 2–18 h of the start and ≤ 60 days old)'
         : 'next is ' + live[0].type;
       const tag = then.split(' — ')[0]; suspectThen[tag] = (suspectThen[tag] || 0) + 1;
       add(id, String(s.i.time).slice(0, 10), 'SUSPECT: OUT minutes after IN',
@@ -305,11 +306,13 @@ function duplicateCleanup_(apply) {
  * Before v36, a false "not saved" error made staff punch again, and the retry was saved as the opposite type:
  *  A) start-of-shift retry:  IN 09:00 → OUT 09:05 (the retry) → IN 18:02 (really the OUT) → next punch is an IN
  *     (or nothing, over 24 h ago).  Fix: remove the 09:05 OUT, turn the 18:02 IN into an OUT → 09:00–18:02.
+ *  C) start-of-shift retry, real OUT saved: IN 18:09 → OUT 18:14 (the retry) → OUT 02:58 (no IN between).
+ *     Fix: remove the 18:14 OUT → 18:09–02:58.
  *  B) end-of-shift retry:    … OUT 18:02 → IN 18:06 (the retry) → next punch is an IN (or nothing, over 24 h ago).
  *     Fix: remove the 18:06 IN.
  * Only the app's own punches (ACCEPTED / APPROVED) are touched — never MANUAL, never anything still FLAGGED.
  * "Remove" = status REJECTED with a note; "turn into OUT" = type changed with a note saying it was an IN.
- * Pattern A also needs the resulting shift to be 2–18 h. Anything that would LOWER the employee's hours is skipped
+ * Patterns A and C also need the resulting shift to be 2–18 h. Anything that would LOWER the employee's hours is skipped
  * and listed. Last 60 days. Idempotent.
  *   previewRetryFlipRepair()  — changes nothing, fills the "Retry Flip Repair" tab
  *   applyRetryFlipRepair()    — does exactly what the preview lists
@@ -346,6 +349,10 @@ function retryFlipRepair_(apply) {
         if (type[a] === 'IN' && type[b] === 'OUT' && ep(b) - ep(a) < SHORT && c !== undefined && type[c] === 'IN' && dangling(L, k + 2)
             && machine(b) && machine(c) && status[a] !== 'FLAGGED' && ep(c) - ep(a) >= 2 * H && ep(c) - ep(a) <= 18 * H)
           fix = { kind: 'A: retry at start', drop: [b], flip: c, lo: ep(a), hi: ep(c) };
+        // C) IN → OUT minutes later → the real OUT (two OUTs in a row, no IN between)
+        else if (type[a] === 'IN' && type[b] === 'OUT' && ep(b) - ep(a) < SHORT && c !== undefined && type[c] === 'OUT'
+            && machine(b) && status[a] !== 'FLAGGED' && status[c] !== 'FLAGGED' && ep(c) - ep(a) >= 2 * H && ep(c) - ep(a) <= 18 * H)
+          fix = { kind: 'C: retry at start, real OUT saved', drop: [b], flip: null, lo: ep(a), hi: ep(c) };
         // B) OUT → IN minutes later that never got an OUT
         else if (type[a] === 'OUT' && type[b] === 'IN' && ep(b) - ep(a) < SHORT && machine(b) && status[a] !== 'FLAGGED' && dangling(L, k + 1))
           fix = { kind: 'B: retry at end', drop: [b], flip: null, lo: ep(a), hi: ep(b) };
@@ -360,7 +367,7 @@ function retryFlipRepair_(apply) {
           out.push([empId, all[a].name, fix.kind, what, sum(before).toFixed(2), fmt(before), '', '', 'SKIPPED: would lose hours — check by hand', '']);
           continue;
         }
-        if (fix.flip !== null) nA++; else nB++;
+        if (fix.flip !== null || fix.kind[0] === 'C') nA++; else nB++;
         if (sum(after) > sum(before) + 0.05) gained++;
         out.push([empId, all[a].name, fix.kind, what, sum(before).toFixed(2), fmt(before), sum(after).toFixed(2), fmt(after), sum(after) > sum(before) + 0.05 ? 'more hours' : 'same hours', apply ? 'APPLIED' : 'preview']);
         if (apply) {
