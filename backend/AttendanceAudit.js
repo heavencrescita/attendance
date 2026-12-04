@@ -289,3 +289,88 @@ function duplicateCleanup_(apply) {
     Logger.log((apply ? 'APPLIED: ' : 'PREVIEW: ') + removed + ' duplicate punches in ' + groups + ' groups · ' + gained + ' gain hours · skipped (would lose hours): ' + skipped);
   } finally { lock.releaseLock(); }
 }
+
+/* ============================== REPAIR: retry flips from before v36 ==============================
+ * Before v36, a false "not saved" error made staff punch again, and the retry was saved as the opposite type:
+ *  A) start-of-shift retry:  IN 09:00 → OUT 09:05 (the retry) → IN 18:02 (really the OUT) → next punch is an IN
+ *     (or nothing, over 24 h ago).  Fix: remove the 09:05 OUT, turn the 18:02 IN into an OUT → 09:00–18:02.
+ *  B) end-of-shift retry:    … OUT 18:02 → IN 18:06 (the retry) → next punch is an IN (or nothing, over 24 h ago).
+ *     Fix: remove the 18:06 IN.
+ * Only the app's own punches (ACCEPTED / APPROVED) are touched — never MANUAL, never anything still FLAGGED.
+ * "Remove" = status REJECTED with a note; "turn into OUT" = type changed with a note saying it was an IN.
+ * Pattern A also needs the resulting shift to be 2–18 h. Anything that would LOWER the employee's hours is skipped
+ * and listed. Last 60 days. Idempotent.
+ *   previewRetryFlipRepair()  — changes nothing, fills the "Retry Flip Repair" tab
+ *   applyRetryFlipRepair()    — does exactly what the preview lists
+ */
+function previewRetryFlipRepair() { return retryFlipRepair_(false); }
+function applyRetryFlipRepair() { return retryFlipRepair_(true); }
+
+function retryFlipRepair_(apply) {
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const now = Date.now(), since = now - 60 * 864e5, SHORT = 20 * 60000, H = 3600000;
+    const all = rows_('Punches'), status = all.map(r => r.status), type = all.map(r => r.type);
+    const machine = i => status[i] === 'ACCEPTED' || status[i] === 'APPROVED';
+    const byEmp = {};
+    all.forEach((r, i) => { if (r.status !== 'REJECTED' && Number(r.epoch) >= since - 2 * 864e5) (byEmp[r.empId] = byEmp[r.empId] || []).push(i); });
+    const ep = i => Number(all[i].epoch), hm = i => String(all[i].time).slice(5, 16).replace('T', ' ');
+    const around = (empId, lo, hi) => {
+      const ps = all.map((r, i) => Object.assign({}, r, { status: status[i], type: type[i] })).filter(r => r.empId === empId && Number(r.epoch) >= lo - 2 * 864e5 && Number(r.epoch) <= hi + 2 * 864e5);
+      return auditPair_(ps, AUDIT_COUNTED_).shifts.filter(s => Number(s.i.epoch) >= lo - 864e5 && Number(s.i.epoch) <= hi + 864e5);
+    };
+    const fmt = sh => sh.map(s => String(s.i.time).slice(5, 10) + ' ' + String(s.i.time).slice(11, 16) + '→' + String(s.o.time).slice(11, 16) + ' (' + s.h.toFixed(1) + ' h)').join(', ') || 'none';
+    const sum = sh => sh.reduce((t, s) => t + s.h, 0);
+    const out = []; let nA = 0, nB = 0, skipped = 0, gained = 0;
+    Object.keys(byEmp).forEach(empId => {
+      const live = () => byEmp[empId].filter(i => status[i] !== 'REJECTED').sort((a, b) => ep(a) - ep(b));
+      // the punch after position k is an IN, or there is none and it is over 24 h old → this IN never got an OUT
+      const dangling = (L, k) => L[k + 1] === undefined ? now - ep(L[k]) > 24 * H : type[L[k + 1]] === 'IN';
+      let L = live();
+      for (let k = 0; k < L.length; k++) {
+        const a = L[k], b = L[k + 1], c = L[k + 2];
+        if (b === undefined || ep(a) < since) continue;
+        let fix = null;
+        // A) IN → OUT minutes later → IN that never got an OUT
+        if (type[a] === 'IN' && type[b] === 'OUT' && ep(b) - ep(a) < SHORT && c !== undefined && type[c] === 'IN' && dangling(L, k + 2)
+            && machine(b) && machine(c) && status[a] !== 'FLAGGED' && ep(c) - ep(a) >= 2 * H && ep(c) - ep(a) <= 18 * H)
+          fix = { kind: 'A: retry at start', drop: [b], flip: c, lo: ep(a), hi: ep(c) };
+        // B) OUT → IN minutes later that never got an OUT
+        else if (type[a] === 'OUT' && type[b] === 'IN' && ep(b) - ep(a) < SHORT && machine(b) && status[a] !== 'FLAGGED' && dangling(L, k + 1))
+          fix = { kind: 'B: retry at end', drop: [b], flip: null, lo: ep(a), hi: ep(b) };
+        if (!fix) continue;
+        const before = around(empId, fix.lo, fix.hi);
+        fix.drop.forEach(i => { status[i] = 'REJECTED'; }); if (fix.flip !== null) type[fix.flip] = 'OUT';
+        const after = around(empId, fix.lo, fix.hi);
+        const what = fix.drop.map(i => 'remove ' + all[i].type + ' ' + hm(i)).concat(fix.flip !== null ? ['IN ' + hm(fix.flip) + ' → OUT'] : []).join(', ');
+        if (sum(after) < sum(before) - 0.05) {
+          fix.drop.forEach(i => { status[i] = all[i].status; }); if (fix.flip !== null) type[fix.flip] = all[fix.flip].type;
+          skipped++;
+          out.push([empId, all[a].name, fix.kind, what, sum(before).toFixed(2), fmt(before), '', '', 'SKIPPED: would lose hours — check by hand', '']);
+          continue;
+        }
+        if (fix.flip !== null) nA++; else nB++;
+        if (sum(after) > sum(before) + 0.05) gained++;
+        out.push([empId, all[a].name, fix.kind, what, sum(before).toFixed(2), fmt(before), sum(after).toFixed(2), fmt(after), sum(after) > sum(before) + 0.05 ? 'more hours' : 'same hours', apply ? 'APPLIED' : 'preview']);
+        if (apply) {
+          const when = iso_(new Date());
+          fix.drop.forEach(i => updateObj_('Punches', i, { status: 'REJECTED', reviewedBy: 'repair', reviewedAt: when,
+            reviewNote: (all[i].reviewNote ? all[i].reviewNote + '; ' : '') + 'Retry flip: duplicate punch minutes after the previous one (was ' + all[i].status + ' ' + all[i].type + ')' }));
+          if (fix.flip !== null) updateObj_('Punches', fix.flip, { type: 'OUT', reviewedBy: 'repair', reviewedAt: when,
+            reviewNote: (all[fix.flip].reviewNote ? all[fix.flip].reviewNote + '; ' : '') + 'Retry flip: was saved as IN, really the OUT' });
+        }
+        L = live(); k = -1;   // re-scan this employee with the fix in place
+      }
+    });
+    if (apply && (nA + nB)) audit_('repair', 'applyRetryFlipRepair', nA + ' start-of-shift and ' + nB + ' end-of-shift retry flips fixed');
+    const ss = ss_(); let sh = ss.getSheetByName('Retry Flip Repair');
+    if (!sh) sh = ss.insertSheet('Retry Flip Repair'); else sh.clear();
+    const head = [[(apply ? 'APPLIED ' : 'PREVIEW ') + iso_(new Date()) + (apply ? '' : ' — nothing changed. Run applyRetryFlipRepair to do this.'), '', '', '', '', '', '', '', '', ''],
+      ['', 'Start-of-shift fixes: ' + nA, 'End-of-shift fixes: ' + nB, 'Fixes that gain hours: ' + gained, 'Skipped (would lose hours): ' + skipped, '', '', '', '', ''],
+      ['WAFF ID', 'Name', 'Pattern', 'Change', 'Hours before', 'Shifts before', 'Hours after', 'Shifts after', 'Result', 'State']];
+    const rowsOut = head.concat(out);
+    sh.getRange(1, 1, rowsOut.length, 10).setNumberFormat('@').setValues(rowsOut.map(r => r.map(v => String(v))));
+    sh.getRange(3, 1, 1, 10).setFontWeight('bold'); sh.setFrozenRows(3);
+    Logger.log((apply ? 'APPLIED: ' : 'PREVIEW: ') + nA + ' start-of-shift + ' + nB + ' end-of-shift retry flips · ' + gained + ' gain hours · skipped (would lose hours): ' + skipped);
+  } finally { lock.releaseLock(); }
+}
