@@ -91,11 +91,13 @@ function auditAttendance() {
       // What follows within 24 h (any status) — says which repair, if any, fits this one.
       const oe = Number(s.o.epoch), nxt = ps.filter(p => Number(p.epoch) > oe && Number(p.epoch) <= oe + 864e5).sort((a, b) => Number(a.epoch) - Number(b.epoch));
       const live = nxt.filter(p => p.status !== 'REJECTED');
+      const gapH = p => (Number(p.epoch) - Number(s.i.epoch)) / 3600000;
       const then = !live.length ? 'NOTHING within 24 h — real OUT never punched; employee must report it'
         : live[0].status === 'FLAGGED' ? 'next punch is FLAGGED — review it first'
         : live[0].status === 'MANUAL' ? 'next punch is MANUAL — HR already added it'
-        : live[0].type === 'IN' && live[1] && live[1].type === 'OUT' ? 'next IN has its own OUT — likely a real short shift, or the evening was punched normally'
-        : live[0].type === 'IN' ? 'next is an IN with no OUT — retry flip (repairable if within 2–18 h of the start and ≤ 60 days old)'
+        : live[0].type === 'IN' && live[1] && live[1].type === 'OUT' && Number(live[1].epoch) - Number(live[0].epoch) < 20 * 60000 ? 'next IN has an OUT minutes later too — retry at both ends (repairable)'
+        : live[0].type === 'IN' && live[1] && live[1].type === 'OUT' ? 'next IN has its own normal OUT — likely a real short shift'
+        : live[0].type === 'IN' ? 'next is an IN with no OUT, ' + (gapH(live[0]) < 2 ? 'under 2 h after the start' : gapH(live[0]) > 18 ? 'over 18 h after the start' : '2–18 h after the start') + ' — retry flip'
         : live[0].type === 'OUT' ? 'next is the real OUT — retry flip (repairable if within 2–18 h of the start and ≤ 60 days old)'
         : 'next is ' + live[0].type;
       const tag = then.split(' — ')[0]; suspectThen[tag] = (suspectThen[tag] || 0) + 1;
@@ -308,11 +310,13 @@ function duplicateCleanup_(apply) {
  *     (or nothing, over 24 h ago).  Fix: remove the 09:05 OUT, turn the 18:02 IN into an OUT → 09:00–18:02.
  *  C) start-of-shift retry, real OUT saved: IN 18:09 → OUT 18:14 (the retry) → OUT 02:58 (no IN between).
  *     Fix: remove the 18:14 OUT → 18:09–02:58.
+ *  D) retry at both ends: IN 09:00 → OUT 09:03 (retry) → IN 18:00 (really the OUT) → OUT 18:04 (retry of it).
+ *     Fix: remove both short OUTs, turn the 18:00 IN into an OUT → 09:00–18:00.
  *  B) end-of-shift retry:    … OUT 18:02 → IN 18:06 (the retry) → next punch is an IN (or nothing, over 24 h ago).
  *     Fix: remove the 18:06 IN.
  * Only the app's own punches (ACCEPTED / APPROVED) are touched — never MANUAL, never anything still FLAGGED.
  * "Remove" = status REJECTED with a note; "turn into OUT" = type changed with a note saying it was an IN.
- * Patterns A and C also need the resulting shift to be 2–18 h. Anything that would LOWER the employee's hours is skipped
+ * Patterns A, C and D also need the resulting shift to be 2–18 h. Anything that would LOWER the employee's hours is skipped
  * and listed. Last 60 days. Idempotent.
  *   previewRetryFlipRepair()  — changes nothing, fills the "Retry Flip Repair" tab
  *   applyRetryFlipRepair()    — does exactly what the preview lists
@@ -345,8 +349,13 @@ function retryFlipRepair_(apply) {
         const a = L[k], b = L[k + 1], c = L[k + 2];
         if (b === undefined || ep(a) < since) continue;
         let fix = null;
+        const d = L[k + 3];
+        // D) retry at both ends: IN 09:00 → OUT 09:03 (retry) → IN 18:00 (really the OUT) → OUT 18:04 (retry of it)
+        if (type[a] === 'IN' && type[b] === 'OUT' && ep(b) - ep(a) < SHORT && c !== undefined && type[c] === 'IN' && d !== undefined && type[d] === 'OUT'
+            && ep(d) - ep(c) < SHORT && machine(b) && machine(c) && machine(d) && status[a] !== 'FLAGGED' && ep(c) - ep(a) >= 2 * H && ep(c) - ep(a) <= 18 * H)
+          fix = { kind: 'D: retry at both ends', drop: [b, d], flip: c, lo: ep(a), hi: ep(d) };
         // A) IN → OUT minutes later → IN that never got an OUT
-        if (type[a] === 'IN' && type[b] === 'OUT' && ep(b) - ep(a) < SHORT && c !== undefined && type[c] === 'IN' && dangling(L, k + 2)
+        else if (type[a] === 'IN' && type[b] === 'OUT' && ep(b) - ep(a) < SHORT && c !== undefined && type[c] === 'IN' && dangling(L, k + 2)
             && machine(b) && machine(c) && status[a] !== 'FLAGGED' && ep(c) - ep(a) >= 2 * H && ep(c) - ep(a) <= 18 * H)
           fix = { kind: 'A: retry at start', drop: [b], flip: c, lo: ep(a), hi: ep(c) };
         // C) IN → OUT minutes later → the real OUT (two OUTs in a row, no IN between)
