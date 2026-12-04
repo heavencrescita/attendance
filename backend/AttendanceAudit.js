@@ -155,41 +155,46 @@ function correctionRepair_(apply) {
       .sort((a, b) => String(a.decidedAt).localeCompare(String(b.decidedAt)));
     const all = rows_('Punches');
     const status = all.map(r => r.status);           // simulated statuses as the replay goes
-    const out = []; let changed = 0, hrsBefore = 0, hrsAfter = 0;
-    const dayHours = (empId, fromEp, toEp) => {
+    const out = []; let changed = 0, hrsBefore = 0, hrsAfter = 0, dropped = 0;
+    // The shifts the pairing makes around this request's window, given the current (simulated) statuses.
+    const dayShifts = (empId, fromEp, toEp) => {
       const ps = all.map((r, i) => Object.assign({}, r, { status: status[i] })).filter(r => r.empId === empId && Number(r.epoch) >= fromEp - AUDIT_MAX_SHIFT_MS_ && Number(r.epoch) <= toEp + AUDIT_MAX_SHIFT_MS_);
-      return auditPair_(ps, AUDIT_COUNTED_).shifts.filter(s => Number(s.i.epoch) >= fromEp - 3 * 3600000 && Number(s.i.epoch) <= toEp).reduce((t, s) => t + s.h, 0);
+      return auditPair_(ps, AUDIT_COUNTED_).shifts.filter(s => Number(s.i.epoch) >= fromEp - 3 * 3600000 && Number(s.i.epoch) <= toEp);
     };
+    const hm = t => String(t).slice(11, 16), fmtShifts = sh => sh.map(s => hm(s.i.time) + '→' + (String(s.o.time).slice(0, 10) !== String(s.i.time).slice(0, 10) ? 'next day ' : '') + hm(s.o.time) + ' (' + s.h.toFixed(1) + ' h)').join(', ') || 'none';
+    const sumH = sh => sh.reduce((t, s) => t + s.h, 0);
     reqs.forEach(q => {
       let w; try { w = correctionWindow_(q); } catch (e) { return; }
-      if (!isFinite(w.inEp) || !isFinite(w.outEp)) { out.push([q.requestId, q.kind, q.empId, q.name, '', 'SKIPPED: unreadable request data', '', '', '']); return; }
+      if (!isFinite(w.inEp) || !isFinite(w.outEp)) { out.push([q.requestId, q.kind, q.empId, q.name, '', '', 'SKIPPED: unreadable request data', '', '', '', '', '', '']); return; }
       const mine = all.map((r, i) => i).filter(i => String(all[i].reviewNote).indexOf(q.requestId) >= 0 && status[i] !== 'REJECTED');
-      if (!mine.length) { out.push([q.requestId, q.kind, q.empId, q.name, String(q.data).slice(0, 60), 'SKIPPED: no manual punch from this request found', '', '', '']); return; }
+      if (!mine.length) { out.push([q.requestId, q.kind, q.empId, q.name, String(q.data).slice(0, 60), '', 'SKIPPED: no manual punch from this request found', '', '', '', '', '', '']); return; }
       const keep = w.keep.concat(mine.map(i => all[i].punchId));
       const hit = all.map((r, i) => i).filter(i => all[i].empId === q.empId && status[i] !== 'REJECTED' && keep.indexOf(all[i].punchId) < 0 && Number(all[i].epoch) >= w.from && Number(all[i].epoch) <= w.to);
-      const before = dayHours(q.empId, w.inEp, w.outEp);
+      const shBefore = dayShifts(q.empId, w.inEp, w.outEp), before = sumH(shBefore);
       hit.forEach(i => { status[i] = 'REJECTED'; });
-      const after = dayHours(q.empId, w.inEp, w.outEp);
+      const shAfter = dayShifts(q.empId, w.inEp, w.outEp), after = sumH(shAfter);
       if (!hit.length) return;   // nothing in the way — this approval already worked
       changed += hit.length; hrsBefore += before; hrsAfter += after;
-      out.push([q.requestId, q.kind, q.empId, q.name, String(new Date(w.inEp).toISOString()).slice(0, 10),
+      if (after < before - 0.05) dropped++;
+      out.push([q.requestId, q.kind, q.empId, q.name, iso_(new Date(w.inEp)).slice(0, 10), hm(iso_(new Date(w.inEp))) + '–' + hm(iso_(new Date(w.outEp))),
         hit.map(i => all[i].type + ' ' + String(all[i].time).slice(11, 16) + ' ' + all[i].status).join(', '),
-        Math.round(before * 100) / 100, Math.round(after * 100) / 100, apply ? 'APPLIED' : 'preview']);
+        Math.round(before * 100) / 100, fmtShifts(shBefore), Math.round(after * 100) / 100, fmtShifts(shAfter),
+        after < before - 0.05 ? 'FEWER HOURS — check' : after > before + 0.05 ? 'more hours' : 'same', apply ? 'APPLIED' : 'preview']);
       if (apply) {
         const when = iso_(new Date());
         hit.forEach(i => updateObj_('Punches', i, { status: 'REJECTED', reviewedBy: 'repair', reviewedAt: when,
           reviewNote: (all[i].reviewNote ? all[i].reviewNote + '; ' : '') + 'Superseded by ' + q.kind + ' ' + q.requestId + ' (was ' + all[i].status + ' ' + all[i].type + ')' }));
       }
     });
-    if (apply && changed) audit_('repair', 'applyCorrectionRepair', changed + ' punches superseded across ' + out.filter(r => r[8] === 'APPLIED').length + ' requests');
+    if (apply && changed) audit_('repair', 'applyCorrectionRepair', changed + ' punches superseded across ' + out.filter(r => r[12] === 'APPLIED').length + ' requests');
     const ss = ss_(); let sh = ss.getSheetByName('Correction Repair');
     if (!sh) sh = ss.insertSheet('Correction Repair'); else sh.clear();
-    const head = [[apply ? 'APPLIED ' + iso_(new Date()) : 'PREVIEW ' + iso_(new Date()) + ' — nothing changed. Run applyCorrectionRepair to do this.', '', '', '', '', '', '', '', ''],
-      ['', 'Punches to supersede: ' + changed, 'Hours on these days: ' + (Math.round(hrsBefore * 10) / 10) + ' → ' + (Math.round(hrsAfter * 10) / 10), '', '', '', '', '', ''],
-      ['Request', 'Kind', 'WAFF ID', 'Name', 'Day', 'Punches superseded', 'Day hours before', 'Day hours after', 'State']];
+    const head = [[apply ? 'APPLIED ' + iso_(new Date()) : 'PREVIEW ' + iso_(new Date()) + ' — nothing changed. Run applyCorrectionRepair to do this.', '', '', '', '', '', '', '', '', '', '', '', ''],
+      ['', 'Punches to supersede: ' + changed, 'Hours on these days: ' + (Math.round(hrsBefore * 10) / 10) + ' → ' + (Math.round(hrsAfter * 10) / 10), 'Rows with fewer hours: ' + dropped, '', '', '', '', '', '', '', '', ''],
+      ['Request', 'Kind', 'WAFF ID', 'Name', 'Day', 'Approved times', 'Punches superseded', 'Hours before', 'Shifts before', 'Hours after', 'Shifts after', 'Change', 'State']];
     const rowsOut = head.concat(out);
-    sh.getRange(1, 1, rowsOut.length, 9).setNumberFormat('@').setValues(rowsOut.map(r => r.map(v => String(v))));
-    sh.getRange(3, 1, 1, 9).setFontWeight('bold'); sh.setFrozenRows(3);
-    Logger.log((apply ? 'APPLIED: ' : 'PREVIEW: ') + changed + ' punches across ' + out.filter(r => !String(r[5]).startsWith('SKIPPED')).length + ' requests · hours ' + hrsBefore.toFixed(1) + ' → ' + hrsAfter.toFixed(1));
+    sh.getRange(1, 1, rowsOut.length, 13).setNumberFormat('@').setValues(rowsOut.map(r => r.map(v => String(v))));
+    sh.getRange(3, 1, 1, 13).setFontWeight('bold'); sh.setFrozenRows(3);
+    Logger.log((apply ? 'APPLIED: ' : 'PREVIEW: ') + changed + ' punches across ' + out.filter(r => !String(r[6]).startsWith('SKIPPED')).length + ' requests · hours ' + hrsBefore.toFixed(1) + ' → ' + hrsAfter.toFixed(1) + ' · rows with fewer hours: ' + dropped);
   } finally { lock.releaseLock(); }
 }
