@@ -59,7 +59,7 @@ function auditAttendance() {
   const byEmp = {};
   all.forEach(p => { const ep = Number(p.epoch); if (isFinite(ep) && ep >= from - AUDIT_MAX_SHIFT_MS_) (byEmp[p.empId] = byEmp[p.empId] || []).push(p); });
   const pair = auditPair_;
-  const flagReasons = {};
+  const flagReasons = {}, suspectThen = {};
   Object.keys(byEmp).forEach(id => {
     if (isTest_(id) && !(empById[id] && empById[id].status === 'Active')) return;
     const ps = byEmp[id];
@@ -87,9 +87,20 @@ function auditAttendance() {
     });
     // 2c. Retry type-flips: an OUT minutes after the IN, usually a re-tap after an error screen
     ifApproved.shifts.forEach(s => {
-      if (s.h * 60 < 20 && String(s.i.time).slice(0, 10) >= fromYmd) add(id, String(s.i.time).slice(0, 10), 'SUSPECT: OUT minutes after IN',
-        Math.round(s.h * 60) + '-minute "shift" — usually a punch that WAS saved, then retried after an error, so the retry was stored as OUT and the real OUT later became a new IN',
-        fmt(s.i) + ' | ' + fmt(s.o), s.h, 'Edit the short OUT away (or to the real OUT time) and fix the following evening IN → OUT');
+      if (!(s.h * 60 < 20 && String(s.i.time).slice(0, 10) >= fromYmd)) return;
+      // What follows within 24 h (any status) — says which repair, if any, fits this one.
+      const oe = Number(s.o.epoch), nxt = ps.filter(p => Number(p.epoch) > oe && Number(p.epoch) <= oe + 864e5).sort((a, b) => Number(a.epoch) - Number(b.epoch));
+      const live = nxt.filter(p => p.status !== 'REJECTED');
+      const then = !live.length ? 'NOTHING within 24 h — real OUT never punched; employee must report it'
+        : live[0].status === 'FLAGGED' ? 'next punch is FLAGGED — review it first'
+        : live[0].status === 'MANUAL' ? 'next punch is MANUAL — HR already added it'
+        : live[0].type === 'IN' && live[1] && live[1].type === 'OUT' ? 'next IN has its own OUT — likely a real short shift, or the evening was punched normally'
+        : live[0].type === 'IN' ? 'next is an IN with no OUT — retry flip (repairable if within 2–18 h of the start and ≤ 60 days old)'
+        : 'next is ' + live[0].type;
+      const tag = then.split(' — ')[0]; suspectThen[tag] = (suspectThen[tag] || 0) + 1;
+      add(id, String(s.i.time).slice(0, 10), 'SUSPECT: OUT minutes after IN',
+        Math.round(s.h * 60) + '-minute "shift" · THEN: ' + then,
+        fmt(s.i) + ' | ' + fmt(s.o) + (nxt.length ? ' || next: ' + nxt.slice(0, 3).map(fmt).join(' | ') : ''), s.h, 'Edit the short OUT away (or to the real OUT time) and fix the following evening IN → OUT');
     });
     // 2d. Approved/accepted pairs counted but REJECTED partner
     ps.filter(p => p.status === 'REJECTED' && Number(p.epoch) >= from).forEach(p =>
@@ -130,7 +141,7 @@ function auditAttendance() {
   sh.getRange(1, 1, rowsOut.length, 9).setNumberFormat('@').setValues(rowsOut.map(r => r.map(v => String(v))));
   sh.getRange(summary.length, 1, 1, 9).setFontWeight('bold');
   sh.setFrozenRows(summary.length);
-  Logger.log('Attendance audit: ' + out.length + ' rows. ' + JSON.stringify(kinds) + ' · hours hidden behind flags: ' + Math.round(hrs * 10) / 10 + ' · flag reasons: ' + JSON.stringify(flagReasons));
+  Logger.log('Attendance audit: ' + out.length + ' rows. ' + JSON.stringify(kinds) + ' · hours hidden behind flags: ' + Math.round(hrs * 10) / 10 + ' · flag reasons: ' + JSON.stringify(flagReasons) + ' · suspect pairs, what follows: ' + JSON.stringify(suspectThen));
 }
 
 /* ============================== REPAIR: corrections approved before v36 ==============================
