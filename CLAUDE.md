@@ -20,8 +20,8 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **37**, deployed 2026-12-04 (safer correction approvals — see below; correction
-   repair not yet applied). v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
+5. Current production version: **38**, deployed 2026-12-04 (refuses duplicate manual punches — see below).
+   v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
 6. Pushing `main` publishes the pages on GitHub Pages at once. When a change spans both, deploy the
@@ -59,6 +59,12 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
 - My BWC (`portal_`) and admin open on the current month. My BWC marks days with waiting/incomplete punches
   (striped cell + notes in the day box); the admin daily view lists flagged punches as "Awaiting review" and
   includes anyone who punched at the selected store.
+
+- Since v38 `addManualPunch_` refuses a punch of the same type within `DUP_MANUAL_MIN` (60) of a live punch
+  with no opposite punch between (`nearbySameType_`) — HR kept re-adding punches the app had saved ("punched but
+  app missed"), splitting one shift into Missing OUT + OUT without IN. Correction approvals pass
+  `skipIfDuplicate`. Existing duplicates: `previewDuplicateCleanup()` → "Duplicate Punch Clean-up" tab →
+  `applyDuplicateCleanup()` (keeps the app's own punch, skips anything that would lose hours).
 
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
