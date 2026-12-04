@@ -20,7 +20,8 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **35**, deployed 2026-12-01 (several self-updating face references, sharper model). v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
+5. Current production version: **36**, deployed 2026-12-04 (attendance fixes — see below; correction repair
+   not yet run). v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
 6. Pushing `main` publishes the pages on GitHub Pages at once. When a change spans both, deploy the
@@ -41,7 +42,7 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
 - Face-id model: full 68-point landmarks (tiny only as a download fallback), detector input 416, warmed
   up right after loading. Same settings in index/manager/admin so references and punches line up.
 
-## Attendance fixes — v36 (built 2026-12-04, NOT yet deployed)
+## Attendance fixes — since v36 (deployed 2026-12-04)
 - Approving a CORRECTION / MISSED_PUNCHOUT now supersedes the wrong punches in that window first
   (`correctionWindow_` / `supersedePunches_`: status REJECTED, note "Superseded by <kind> <requestId> (was …)",
   reversible by approving in Review), then adds the manual punches. Approvals made before v36 are fixed by
