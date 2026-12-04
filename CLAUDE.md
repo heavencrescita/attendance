@@ -20,8 +20,8 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **36**, deployed 2026-12-04 (attendance fixes — see below; correction repair
-   not yet run). v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
+5. Current production version: **37**, deployed 2026-12-04 (safer correction approvals — see below; correction
+   repair not yet applied). v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
 6. Pushing `main` publishes the pages on GitHub Pages at once. When a change spans both, deploy the
@@ -43,11 +43,14 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   up right after loading. Same settings in index/manager/admin so references and punches line up.
 
 ## Attendance fixes — since v36 (deployed 2026-12-04)
-- Approving a CORRECTION / MISSED_PUNCHOUT now supersedes the wrong punches in that window first
-  (`correctionWindow_` / `supersedePunches_`: status REJECTED, note "Superseded by <kind> <requestId> (was …)",
-  reversible by approving in Review), then adds the manual punches. Approvals made before v36 are fixed by
+- Approving a CORRECTION now supersedes the wrong machine punches (ACCEPTED / FLAGGED only — never APPROVED or
+  MANUAL) from 30 min before to 30 min after the corrected shift (`correctionWindow_` / `supersedePunches_`: status
+  REJECTED, note "Superseded by …", reversible by approving in Review), then adds the manual punches. A
+  MISSED_PUNCHOUT only adds the OUT. Either is refused if the shift works out over 20 h (OUT-before-IN typos wrap a
+  day — v36 wrongly reached into the next day's punches; fixed in v37). Older approvals are fixed by
   `previewCorrectionRepair()` → check the "Correction Repair" tab → `applyCorrectionRepair()` (AttendanceAudit.js,
-  run from the editor; idempotent).
+  run from the editor; idempotent; skips any request that would lower a day's hours). The first v36 preview lost
+  hours on 4 rows (that's what drove v37) — never apply without reading the preview.
 - A live-checked punch whose face narrowly missed (score ≤ `FACE_SAMPLE_MAX` 0.65) stores its descriptor in
   `FaceSamples`; when HR approves it (single or the Review tab's "Approve all face-only flags") it is learned as a
   reference (`learnFace_`, anchor kept, cap 5). `approvePunches` action = bulk approve under a lock.
