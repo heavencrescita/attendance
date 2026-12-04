@@ -321,7 +321,8 @@ const Live = (() => {
     let yaw = 0, size = 0;
     if (lm) { const L = lm[234], R = lm[454], N = lm[1]; const w = Math.abs(R.x - L.x) || 1; yaw = (N.x - (L.x + R.x) / 2) / w; size = w; }
     return { faces: (res.faceLandmarks || []).length, blink: ((b.eyeBlinkLeft || 0) + (b.eyeBlinkRight || 0)) / 2,
-      smile: ((b.mouthSmileLeft || 0) + (b.mouthSmileRight || 0)) / 2, jaw: b.jawOpen || 0, yaw: Math.abs(yaw), size };
+      smile: ((b.mouthSmileLeft || 0) + (b.mouthSmileRight || 0)) / 2, jaw: b.jawOpen || 0, yaw: Math.abs(yaw), size,
+      nx: lm ? lm[1].x : 0, ny: lm ? lm[1].y : 0 };
   }
   // per-gesture state machines: must go from neutral → action (so a still face can never pass)
   function detector(g) {
@@ -366,8 +367,43 @@ const Live = (() => {
     }
     out.passed = out.steps.length === steps.length && out.steps.every(s => s.passed) && out.maxFaces === 1;
     out.durationMs = Date.now() - t0;
-    if (out.passed) out.strip = jpeg(stripOf(tiles), 0.72);
+    if (out.passed) { out.strip = jpeg(stripOf(tiles), 0.72); out.turnTile = tiles[tiles.length - 1]; }
     return out;
+  }
+  // After the gesture: wait until the face is back to frontal, eyes open and HELD STILL (nose barely moving over
+  // ~5 frames) before the photo and the face match are taken. Taking them straight after the turn caught people
+  // mid-turn — blurred, sideways selfies and bad match scores. Never blocks: after maxMs it returns ok:false and
+  // the caller uses the best it has.
+  async function settle(video, ui, maxMs) {
+    const lmk = await load();
+    let last = -1, prev = null, steady = 0; const t0 = Date.now();
+    const frame = () => new Promise(r => requestAnimationFrame(() => {
+      const ts = performance.now(); if (ts <= last) { r(null); return; } last = ts;
+      try { r(scores(lmk.detectForVideo(video, ts))); } catch (e) { r(null); }
+    }));
+    if (ui && ui.prompt) ui.prompt('Now look straight at the camera and hold still', 'இப்போது நேராகக் கேமராவைப் பார்த்து அசையாமல் இருங்கள்', 0);
+    while (Date.now() - t0 < (maxMs || 6000)) {
+      const s = await frame(); if (!s) continue;
+      if (ui && ui.face) ui.face(s.faces);
+      const still = prev && Math.hypot(s.nx - prev.nx, s.ny - prev.ny) < 0.006;
+      const good = s.faces === 1 && s.size > 0.15 && s.yaw < 0.08 && s.blink < 0.35 && still;
+      prev = s; steady = good ? steady + 1 : 0;
+      if (steady >= 5) return { ok: true, ms: Date.now() - t0 };
+    }
+    return { ok: false, ms: Date.now() - t0 };
+  }
+  // The punch photo: a full-size frontal frame, with the head-turn frame as a small inset (proof of the live check).
+  function punchPhoto(video, turnTile) {
+    const c = grab(video, 480, true), g = c.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0);   // grab() leaves a mirror transform on the context — undo it so text/inset read normally
+    if (turnTile) {
+      const w = 120, h = Math.round(turnTile.height * w / turnTile.width), x = c.width - w - 8, y = 8;
+      g.fillStyle = '#fff'; g.fillRect(x - 2, y - 2, w + 4, h + 4); g.drawImage(turnTile, x, y, w, h);
+      g.fillStyle = 'rgba(0,0,0,.6)'; g.fillRect(x, y + h - 14, w, 14); g.fillStyle = '#fff'; g.font = '10px sans-serif'; g.fillText('head turn', x + 4, y + h - 4);
+    }
+    g.fillStyle = 'rgba(0,0,0,.55)'; g.fillRect(0, c.height - 18, c.width, 18); g.fillStyle = '#fff200'; g.font = '12px sans-serif';
+    g.fillText('BWC live check ' + new Date().toLocaleString('en-IN'), 6, c.height - 5);
+    return c;
   }
   function stripOf(tiles) {
     const w = tiles[0].width, h = tiles[0].height, c = document.createElement('canvas');
@@ -393,7 +429,7 @@ const Live = (() => {
     let d = 0; for (let j = 0; j < a.length; j += 4) d += Math.abs(a[j] - b[j]) + Math.abs(a[j + 1] - b[j + 1]) + Math.abs(a[j + 2] - b[j + 2]);
     return 1 - d / (a.length / 4 * 3 * 255);
   }
-  return { load, loadFaceId, descriptor, enrollCapture, openCamera, stop, isBlack, brightness, challenge, capturePhoto, similarity, grab, jpeg, TEXT, VIRTUAL };
+  return { load, loadFaceId, descriptor, enrollCapture, settle, punchPhoto, openCamera, stop, isBlack, brightness, challenge, capturePhoto, similarity, grab, jpeg, TEXT, VIRTUAL };
 })();
 
 const API = 'https://script.google.com/macros/s/AKfycbzZzIRS-eO9MykhaJ9MEnDy32U5HEWOyf_WioqUlzUulfICsZ1Gm6ohePmuBmDYdAKx/exec';
@@ -674,7 +710,11 @@ async function startCheck() {
     reportFaceFailure('LIVENESS_FAILED', live);
     return checkFailed(live.error || 'The head turn was not detected. Keep your face in the oval, in good light, and turn slowly to one side');
   }
-  let faceDescriptor = null;
+  let faceDescriptor = null, photo = null;
+  const st = await Live.settle($('video'), ui(), 6000).catch(() => ({ ok: false }));
+  if (myGen !== gen) return;
+  live.settled = st.ok; live.settleMs = st.ms;
+  photo = Live.punchPhoto($('video'), live.turnTile);   // frontal, taken once the face has come to rest
   if (S.hasFace) {
     // Already has a reference photo on file — capture a frontal shot for matching. A mismatch no longer blocks:
     // the server records the punch and flags it for HR with the match score.
@@ -702,8 +742,8 @@ async function startCheck() {
     if (ec.ok) faceDescriptor = ec.descriptor;
   }
   if (myGen !== gen) return;   // backstop: never submit a punch (or a fresh face enrollment) built from a cancelled/logged-out session
-  const selfie = live.strip || Live.jpeg(Live.grab($('video'), 480, true), 0.72);
-  delete live.strip;
+  const selfie = Live.jpeg(photo || Live.grab($('video'), 480, true), 0.72);
+  delete live.strip; delete live.turnTile;   // canvases — not part of the liveness record sent to the server
   await sendPunch(myGen, live, selfie, faceDescriptor);
 }
 
