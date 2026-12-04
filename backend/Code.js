@@ -20,6 +20,10 @@ const VIRTUAL_CAM = /virtual|obs|manycam|droidcam|snap camera|epoccam|iriun|xspl
 const OPEN_SHIFT_MAX_H = 24;         // an IN older than this can no longer be closed by an OUT (June data has 21 h double shifts)
 const PUNCHOUT_CUTOFF_HM = '04:00';  // self-service punch-out stays open until 4am IST — past that a shift can no longer be closed that way, only a missed-punchout request + Sarah's approval can fix it. Hours worked still stop counting at 3am regardless (see payroll-engine.js capOutEpoch_).
 const DUP_PUNCH_MIN = 2;             // ignore a second punch within 2 minutes
+// An OUT this soon after the IN is almost always a retry after a false "not saved" error, which used to close the
+// shift at 0.1 h and turn the real end-of-day punch into a fresh IN. The punch page asks "Are you leaving now?"
+// first and sends confirmShort; without it the server refuses (older cached pages).
+const SHORT_SHIFT_MIN = 20;
 const PIN_MAX_FAILS = 5;             // lock a WAFF ID for 15 min after 5 wrong PINs
 const SESSION_SECONDS = 6 * 60 * 60; // admin session length
 const FACE_DESC_LEN = 128;           // face-api.js faceRecognitionNet descriptor length
@@ -33,6 +37,10 @@ const FACE_ENROLL_ROOT = 'BWC Face Enrollments';
 const FACE_MAX_TEMPLATES = 5;
 const FACE_LEARN_MAX = 0.42;         // only learn from a confident match (stricter than FACE_MATCH_THRESHOLD)
 const FACE_LEARN_MIN = 0.15;         // closer than this to an existing reference adds nothing new — skip it
+// A live-checked punch whose face did NOT match keeps its descriptor in FaceSamples; when HR approves that punch the
+// face is learned as a new reference (HR has looked at it). Only near misses are kept — past this score it is more
+// likely a different person or an unusable photo, and approving it must not teach the system that face.
+const FACE_SAMPLE_MAX = 0.65;
 
 const SHEETS = {
   Stores:    ['code', 'name', 'lat', 'lng', 'radiusM', 'active', 'updatedAt', 'updatedBy', 'capturedBy', 'capturedAt', 'outsideId', 'insideId', 'locked'],
@@ -52,6 +60,7 @@ const SHEETS = {
   Users:     ['user', 'role', 'pwHash', 'pwSalt', 'active', 'createdAt'],
   Config:    ['key', 'value'],
   Audit:     ['time', 'user', 'action', 'detail'],
+  FaceSamples: ['punchId', 'empId', 'descriptor', 'createdAt'],
   FaceCheckFailures: ['ts', 'empId', 'name', 'store', 'kind', 'message', 'maxFaces', 'durationMs', 'steps', 'cameraLabel', 'ua']
 };
 const DEFAULT_CONFIG = { goodAccuracyM: 50, defaultRadiusM: 50, halfDayHrs: 4, weekOffsPerMonth: 4, otMultiplier: 1, maxCaptureAccM: 30 };
@@ -86,15 +95,18 @@ const ACTIONS = {
   staffShifts: staffShifts_, staffRespond: staffRespond_,
   portal: portal_, staffRequest: staffRequest_, staffPin: staffPin_, reviewRequest: reviewRequest_, setBank: setBank_, testAccount: testAccount_, releaseMonth: releaseMonth_,
   forceFaceReenroll: forceFaceReenroll_, bulkApproveFaceResets: bulkApproveFaceResets_,
-    complaintTurn: complaintTurn_, complaintSubmit: complaintSubmit_, complaints: complaints_, resolveComplaint: resolveComplaint_, analyzeComplaints: analyzeComplaints_, cleanupDuplicatePunches: cleanupDuplicatePunches_, flagPunchesReview: flagPunchesReview_, faceCheckFailure: faceCheckFailure_, faceFailures: faceFailures_
+    complaintTurn: complaintTurn_, complaintSubmit: complaintSubmit_, complaints: complaints_, resolveComplaint: resolveComplaint_, analyzeComplaints: analyzeComplaints_, cleanupDuplicatePunches: cleanupDuplicatePunches_, flagPunchesReview: flagPunchesReview_, faceCheckFailure: faceCheckFailure_, faceFailures: faceFailures_, approvePunches: approvePunches_
 };
 
 /* ============================== STAFF ============================== */
 function staffStatus_(p) {
   const emp = checkPin_(p.id, p.pin);
   const open = openShift_(emp.id, Date.now());
+  const last = lastPunch_(emp.id);
   return { ok: true, id: emp.id, name: emp.name, branch: emp.branch, roaming: emp.roaming === 'Yes',
            next: open ? 'OUT' : 'IN', openSince: open ? open.time : null, openStore: open ? open.store : null,
+           lastPunch: last ? { type: last.type, time: last.time, epoch: Number(last.epoch), status: last.status, reason: last.reason, store: last.store } : null,
+           shortShiftMin: SHORT_SHIFT_MIN,
            missedPunch: missedPunch_(emp.id), hasFace: !!emp.faceDescriptor,
            challenge: issueChallenge_(emp.id, 'punch') };
 }
@@ -111,7 +123,7 @@ function punch_(p) {
   // A failed face match used to throw here, so nothing was recorded and the employee could retry for 30+
   // minutes. Now it never blocks: the punch is recorded at the real time and FLAGGED with the match score,
   // and HR compares the selfie with the photo on file in the Review tab.
-  let faceReason = '', autoEnrollDescriptor = null, learnDescriptor = null;
+  let faceReason = '', autoEnrollDescriptor = null, learnDescriptor = null, sampleDescriptor = null;
   const fd = p.faceDescriptor;
   const fdValid = Array.isArray(fd) && fd.length === FACE_DESC_LEN && fd.every(x => typeof x === 'number' && isFinite(x));
   if (emp.faceDescriptor) {
@@ -123,7 +135,10 @@ function punch_(p) {
       // of small steps from slowly drifting the references away from the real person.
       if (dist >= FACE_LEARN_MIN && dist <= FACE_LEARN_MAX && live.ok && euclid_(tpl[0], fd) <= FACE_MATCH_THRESHOLD) learnDescriptor = fd;
       if (!tpl.length) faceReason = 'Face not checked — stored face data unreadable, re-enroll this employee';
-      else if (dist > FACE_MATCH_THRESHOLD) faceReason = 'Face did not match photo on file (score ' + dist.toFixed(2) + ', needs ≤ ' + FACE_MATCH_THRESHOLD + ')';
+      else if (dist > FACE_MATCH_THRESHOLD) {
+        faceReason = 'Face did not match photo on file (score ' + dist.toFixed(2) + ', needs ≤ ' + FACE_MATCH_THRESHOLD + ')';
+        if (live.ok && dist <= FACE_SAMPLE_MAX) sampleDescriptor = fd;   // learned only if HR approves this punch
+      }
       else if (!live.ok) faceReason = 'Face matches photo on file (score ' + dist.toFixed(2) + ')';
     }
   } else if (fdValid && live.ok) {
@@ -141,7 +156,7 @@ function punch_(p) {
   // selfie — tagged LOCK_BUSY so the client can retry automatically instead of the employee just seeing an
   // error and possibly walking away with their punch never recorded.
   try { lock.waitLock(10000); } catch (e) { throw new Error('LOCK_BUSY: The server was busy for a moment — please tap Punch again.'); }
-  let rowNum, type, when, result;
+  let rowNum, type, when, result, punchId;
   try {
     const now = Date.now();
     const cfg = config_();
@@ -151,6 +166,10 @@ function punch_(p) {
     }
     const open = openShift_(emp.id, now);
     type = open ? 'OUT' : 'IN';
+    if (open && now - Number(open.epoch) < SHORT_SHIFT_MIN * 60000 && !p.confirmShort) {
+      throw new Error('Your punch IN at ' + Utilities.formatDate(new Date(Number(open.epoch)), TZ, 'HH:mm') + ' is already saved — nothing more to do. ' +
+        'If you really are leaving now, log in again and confirm. · உங்கள் IN ஏற்கனவே பதிவாகியுள்ளது');
+    }
 
     // Geofence — computed here, never trusted from the phone
     const stores = rows_('Stores').filter(s => truthy_(s.active));
@@ -181,7 +200,7 @@ function punch_(p) {
     if (faceReason) { reason = reason ? reason + '; ' + faceReason : faceReason; status = 'FLAGGED'; }
 
     when = new Date(now);
-    const punchId = 'P' + now.toString(36).toUpperCase() + Math.floor(Math.random() * 1296).toString(36).toUpperCase();
+    punchId = 'P' + now.toString(36).toUpperCase() + Math.floor(Math.random() * 1296).toString(36).toUpperCase();
     // selfieId is left blank here on purpose — the Drive upload is the slow part of a punch (often 1-5s+,
     // sometimes much worse) and used to run INSIDE this lock, so every punch serialized behind whichever
     // one was mid-upload. That's what was driving simultaneous-execution count up at busy moments. The
@@ -220,15 +239,10 @@ function punch_(p) {
     } catch (err) { /* if this fails, faceDescriptor stays empty and the next punch retries the enrollment */ }
   }
   if (learnDescriptor && result.status === 'ACCEPTED') {
-    try {
-      const emps = rows_('Employees'); const ei = emps.findIndex(r => r.id === emp.id);
-      // Re-read: the stored references may have been reset or re-enrolled since this punch started.
-      const cur = ei >= 0 ? faceTemplates_(emps[ei].faceDescriptor) : [];
-      if (cur.length && Math.min.apply(null, cur.map(t => euclid_(t, learnDescriptor))) >= FACE_LEARN_MIN) {
-        const next = [cur[0]].concat(cur.slice(1).concat([roundDesc_(learnDescriptor)]).slice(-(FACE_MAX_TEMPLATES - 1)));
-        updateObj_('Employees', ei, { faceDescriptor: JSON.stringify(next) });
-      }
-    } catch (err) { /* learning is a bonus — never let it affect the punch */ }
+    try { learnFace_(emp.id, learnDescriptor); } catch (err) { /* learning is a bonus — never let it affect the punch */ }
+  }
+  if (sampleDescriptor) {
+    try { appendObj_('FaceSamples', { punchId, empId: emp.id, descriptor: JSON.stringify(roundDesc_(sampleDescriptor)), createdAt: iso_(when) }); } catch (err) { /* same */ }
   }
   return result;
 }
@@ -351,6 +365,43 @@ function faceTemplates_(raw) {
   return t.filter(d => Array.isArray(d) && d.length === FACE_DESC_LEN && d.every(x => typeof x === 'number' && isFinite(x)));
 }
 function roundDesc_(d) { return d.map(x => Math.round(x * 1e5) / 1e5); }   // keeps 5 references well inside a sheet cell
+// Adds a reference face: the original enrollment (index 0) always stays, the oldest learned one drops off past the cap.
+// Re-reads the row, since references may have been reset or re-enrolled meanwhile. Returns true if it was added.
+function learnFace_(empId, desc) {
+  const emps = rows_('Employees'); const ei = emps.findIndex(r => r.id === empId);
+  const cur = ei >= 0 ? faceTemplates_(emps[ei].faceDescriptor) : [];
+  if (!cur.length || Math.min.apply(null, cur.map(t => euclid_(t, desc))) < FACE_LEARN_MIN) return false;
+  const next = [cur[0]].concat(cur.slice(1).concat([roundDesc_(desc)]).slice(-(FACE_MAX_TEMPLATES - 1)));
+  updateObj_('Employees', ei, { faceDescriptor: JSON.stringify(next) });
+  return true;
+}
+// The punches an approved CORRECTION / MISSED_PUNCHOUT request replaces.
+//  CORRECTION (worked inT–outT on date): every punch from 30 min before the start to 30 min after the end —
+//    e.g. a lost morning IN whose evening OUT was saved as IN, or an IN + a retry "OUT" minutes later.
+//  MISSED_PUNCHOUT (IN with no OUT): every punch after that IN up to 30 min past the reported OUT — e.g. the
+//    evening "IN" that was really the OUT. The IN itself is kept.
+function correctionWindow_(q) {
+  const d = JSON.parse(q.data || '{}'), M = 30 * 60000;
+  if (q.kind === 'CORRECTION') {
+    const inEp = new Date(d.date + 'T' + d.inT + ':00+05:30').getTime(); let outEp = new Date(d.date + 'T' + d.outT + ':00+05:30').getTime();
+    if (outEp <= inEp) outEp += 864e5;   // finished after midnight
+    return { inEp, outEp, from: inEp - M, to: outEp + M, keep: [] };
+  }
+  const inEp = new Date(d.inTime).getTime(); let outEp = new Date(d.date + 'T' + d.outT + ':00+05:30').getTime();
+  if (outEp <= inEp) outEp += 864e5;
+  return { inEp, outEp, from: inEp + 1, to: outEp + M, keep: [String(d.punchId || '')] };
+}
+// Marks an employee's non-rejected punches in [fromEp, toEp] as REJECTED, noting why and their old status so
+// HR can see (and undo by approving) them. Returns the punchIds changed. Caller holds the script lock.
+function supersedePunches_(empId, fromEp, toEp, keepIds, note, user) {
+  const all = rows_('Punches'), hit = [];
+  all.forEach((r, i) => { const ep = Number(r.epoch); if (r.empId === empId && r.status !== 'REJECTED' && keepIds.indexOf(r.punchId) < 0 && ep >= fromEp && ep <= toEp) hit.push(i); });
+  const when = iso_(new Date());
+  hit.forEach(i => updateObj_('Punches', i, { status: 'REJECTED', reviewedBy: user, reviewedAt: when,
+    reviewNote: (all[i].reviewNote ? all[i].reviewNote + '; ' : '') + note + ' (was ' + all[i].status + ' ' + all[i].type + ')' }));
+  if (hit.length) audit_(user, 'supersedePunches', empId + ' ' + hit.map(i => all[i].punchId + ' ' + all[i].type + ' ' + all[i].time).join(', ') + ' — ' + note);
+  return hit.map(i => all[i].punchId);
+}
 function bytesHash_(bytes) {
   return 'x' + Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bytes).map(b => ('0' + (b & 255).toString(16)).slice(-2)).join('').slice(0, 40);
 }
@@ -601,12 +652,45 @@ function saveStore_(p) {
 
 function reviewPunch_(p) {
   const who = auth_(p, true);
-  const all = rows_('Punches'); const i = all.findIndex(r => r.punchId === p.punchId);
-  if (i < 0) throw new Error('Punch not found');
-  const status = p.decision === 'approve' ? 'APPROVED' : 'REJECTED';
-  updateObj_('Punches', i, { status, reviewedBy: who.user, reviewedAt: iso_(new Date()), reviewNote: String(p.note || '') });
-  audit_(who.user, 'reviewPunch', p.punchId + ' ' + all[i].empId + ' ' + all[i].type + ' → ' + status);
-  return { ok: true };
+  const lock = LockService.getScriptLock(); lock.waitLock(20000);
+  let learned = 0;
+  try {
+    const all = rows_('Punches'); const i = all.findIndex(r => r.punchId === p.punchId);
+    if (i < 0) throw new Error('Punch not found');
+    const status = p.decision === 'approve' ? 'APPROVED' : 'REJECTED';
+    updateObj_('Punches', i, { status, reviewedBy: who.user, reviewedAt: iso_(new Date()), reviewNote: String(p.note || '') });
+    audit_(who.user, 'reviewPunch', p.punchId + ' ' + all[i].empId + ' ' + all[i].type + ' → ' + status);
+    if (status === 'APPROVED') learned = learnFromApproved_([all[i]]);
+  } finally { lock.releaseLock(); }
+  return { ok: true, learned };
+}
+// HR approved these punches after looking at the selfie: learn the faces that only narrowly missed.
+function learnFromApproved_(punches) {
+  const ids = {}; punches.forEach(r => { ids[r.punchId] = r.empId; });
+  let n = 0;
+  rows_('FaceSamples').forEach(s => {
+    if (ids[s.punchId] !== s.empId) return;
+    try { const d = JSON.parse(s.descriptor); if (Array.isArray(d) && d.length === FACE_DESC_LEN && learnFace_(s.empId, d)) n++; } catch (e) { /* skip a bad sample */ }
+  });
+  return n;
+}
+// Admin → Review "Approve all face-only flags": approves many FLAGGED punches at once. Each is re-checked under the
+// lock (still FLAGGED), so a punch someone else just reviewed is left alone.
+function approvePunches_(p) {
+  const who = auth_(p, true);
+  const want = {}; (Array.isArray(p.punchIds) ? p.punchIds : []).slice(0, 500).forEach(id => { want[String(id)] = true; });
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const all = rows_('Punches'), when = iso_(new Date()), done = [];
+    all.forEach((r, i) => {
+      if (!want[r.punchId] || r.status !== 'FLAGGED') return;
+      updateObj_('Punches', i, { status: 'APPROVED', reviewedBy: who.user, reviewedAt: when, reviewNote: String(p.note || 'Bulk approved: face-only flag') });
+      done.push(r);
+    });
+    const learned = learnFromApproved_(done);
+    if (done.length) audit_(who.user, 'approvePunches', done.length + ' punches: ' + done.map(r => r.punchId + ' ' + r.empId + ' ' + r.type).join(', ').slice(0, 2000));
+    return { ok: true, approved: done.length, skipped: Object.keys(want).length - done.length, learned };
+  } finally { lock.releaseLock(); }
 }
 
 function addManualPunch_(p) {
@@ -616,7 +700,7 @@ function addManualPunch_(p) {
   const t = new Date(p.time);   // "2026-10-09T18:30:00+05:30"
   if (isNaN(t.getTime())) throw new Error('Invalid time');
   if (!p.note) throw new Error('A reason is required for a manual punch');
-  const id = 'M' + Date.now().toString(36).toUpperCase();
+  const id = 'M' + Date.now().toString(36).toUpperCase() + Math.floor(Math.random() * 1296).toString(36).toUpperCase();   // suffix: a correction adds two in the same instant
   appendObj_('Punches', { punchId: id, empId: emp.id, name: emp.name, type: p.type === 'OUT' ? 'OUT' : 'IN', time: iso_(t), epoch: t.getTime(),
     lat: '', lng: '', accuracyM: '', store: p.store || emp.branch, distanceM: '', status: 'MANUAL', reason: 'Added by ' + who.user,
     selfieId: '', pairedIn: '', device: '', reviewedBy: who.user, reviewedAt: iso_(new Date()), reviewNote: String(p.note) });
@@ -1096,7 +1180,8 @@ function portal_(p) {
   const months = [...new Set(v9All.map(r => r.month).concat(imp.map(r => r.month), allP.map(r => periodOf_(String(r.time).slice(0, 10))), [nowM]))].filter(x => /^\d{4}-\d{2}$/.test(x)).sort();
   // Pay is only shown for months the admin has released; attendance is always shown
   const rel = released_(), paid = v9All.filter(r => rel[r.month]).map(r => r.month).sort();
-  let month = /^\d{4}-\d{2}$/.test(p.month || '') ? p.month : (paid[paid.length - 1] || nowM);
+  // Opens on the current month (where today's punches are); last month's payslip is a tap away on the home screen.
+  let month = /^\d{4}-\d{2}$/.test(p.month || '') ? p.month : nowM;
   const open = !!rel[month];
   const pb = periodBounds_(month);
   const start = pb.start - 24 * 3600000, end = pb.end + 24 * 3600000;
@@ -1202,17 +1287,23 @@ function reviewRequest_(p) {
     const upd = {}; PROFILE_KEYS.forEach(f => { if (d[f] !== undefined) upd[f] = d[f]; });
     updateObj_('Employees', k, Object.assign(upd, { updatedAt: iso_(new Date()), updatedBy: who.user }));
   }
-  if (ok && q.kind === 'CORRECTION') {
-    const tin = new Date(d.date + 'T' + d.inT + ':00+05:30'); let tout = new Date(d.date + 'T' + d.outT + ':00+05:30');
-    if (tout <= tin) tout = new Date(tout.getTime() + 864e5);   // finished after midnight
-    const note = 'Staff correction ' + q.requestId + ': ' + d.reason;
-    addManualPunch_({ token: p.token, empId: q.empId, type: 'IN', time: iso_(tin), note, store: p.store });
-    addManualPunch_({ token: p.token, empId: q.empId, type: 'OUT', time: iso_(tout), note, store: p.store });
-  }
-  if (ok && q.kind === 'MISSED_PUNCHOUT') {
-    const tin = new Date(d.inTime); let tout = new Date(d.date + 'T' + d.outT + ':00+05:30');
-    if (tout <= tin) tout = new Date(tout.getTime() + 864e5);   // finished after midnight
-    addManualPunch_({ token: p.token, empId: q.empId, type: 'OUT', time: iso_(tout), note: 'Missed punch-out ' + q.requestId + ': ' + d.reason, store: p.store });
+  // Approving a correction / missed punch-out used to ADD manual punches on top of the wrong ones, so the
+  // pairing mixed old and new and the day often still showed 0 h. Now the wrong punches in that window are
+  // superseded first (status REJECTED with a note naming the request and their old status — reversible),
+  // then the manual punches are added. See correctionWindow_ for exactly which punches are replaced.
+  if (ok && (q.kind === 'CORRECTION' || q.kind === 'MISSED_PUNCHOUT')) {
+    const w = correctionWindow_(q);
+    const lock = LockService.getScriptLock(); lock.waitLock(20000);
+    try {
+      supersedePunches_(q.empId, w.from, w.to, w.keep, 'Superseded by ' + q.kind + ' ' + q.requestId, who.user);
+      if (q.kind === 'CORRECTION') {
+        const note = 'Staff correction ' + q.requestId + ': ' + d.reason;
+        addManualPunch_({ token: p.token, empId: q.empId, type: 'IN', time: iso_(new Date(w.inEp)), note, store: p.store });
+        addManualPunch_({ token: p.token, empId: q.empId, type: 'OUT', time: iso_(new Date(w.outEp)), note, store: p.store });
+      } else {
+        addManualPunch_({ token: p.token, empId: q.empId, type: 'OUT', time: iso_(new Date(w.outEp)), note: 'Missed punch-out ' + q.requestId + ': ' + d.reason, store: p.store });
+      }
+    } finally { lock.releaseLock(); }
   }
   // Approving clears the stored face reference — Sarah's approval is the supervision this needs, the same
   // way enrollFace_ (manager present, live capture) is supervised. The employee self-enrolls again on their

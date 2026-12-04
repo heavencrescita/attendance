@@ -104,6 +104,10 @@ main{max-width:560px;margin:0 auto;padding:18px 16px calc(96px + env(safe-area-i
 .legend{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px;font-size:12.5px;color:var(--muted)}
 .legend em{display:inline-block;width:14px;height:14px;border-radius:4px;vertical-align:-2px;margin-right:5px}
 .lg-full{background:radial-gradient(#fff3c4,#f6c24e 40%,#d88f17)}.lg-half{background:linear-gradient(180deg,#b77d2b 50%,#f2bb47 50%)}
+.cell.pend{background:repeating-linear-gradient(135deg,#b77d2b 0 5px,#e0a33a 5px 10px);box-shadow:inset 0 3px 5px rgba(80,45,5,.45);color:#fff}
+.cell.attn::before{content:"";position:absolute;left:3px;top:3px;width:7px;height:7px;border-radius:50%;background:#e0452b;box-shadow:0 0 0 1.5px #fff}
+.lg-pend{background:repeating-linear-gradient(135deg,#b77d2b 0 3px,#e0a33a 3px 6px)}
+.pnote{font-size:14px}.pnote.wait div:last-child{color:#9a6500}.pnote.fix div:last-child{color:#b3261e}
 .lg-none{background:#b77d2b;box-shadow:inset 0 2px 3px rgba(80,45,5,.5)}.lg-plan{position:relative;background:#b77d2b}.lg-plan::after{content:"";position:absolute;right:2px;bottom:2px;width:5px;height:5px;border-radius:50%;background:#2a1a14}
 
 .day{margin-top:14px;border-radius:16px;background:var(--bg);padding:14px}
@@ -397,6 +401,20 @@ function derive() {
   if (v0 && v0.plan !== '' && v0.plan != null) Object.assign(emp, { payType: v0.payType || e.payType, plan: Number(v0.plan), duty: Number(v0.duty) || e.duty, woEligible: v0.woEligible || e.woEligible, woDays: v0.woDays === '' ? e.woDays : v0.woDays, dailyRate: Number(v0.dailyRate) || 0, status: v0.status || e.status });
   D.emp = emp;
   D.shifts = shifts;
+  // Punches that are recorded but not (yet) counted — shown on the day instead of a blank "not worked".
+  const notes = {}, note = (p, text, kind) => { const t = istParts(p.time); if (periodOf(t.date) !== D.month) return; (notes[t.date] = notes[t.date] || []).push({ id: p.punchId, time: t.time, type: p.type, text, kind }); };
+  (D.punches || []).filter(p => p.status === 'FLAGGED').forEach(p => note(p, 'Waiting for HR approval — not counted yet', 'wait'));
+  // Pair as if pending punches were approved, so an OUT whose IN is only waiting for HR isn't called "no IN found".
+  buildShifts((D.punches || []).map(p => p.status === 'FLAGGED' ? Object.assign({}, p, { status: 'APPROVED' }) : p)).issues.forEach(i => {
+    if (i.kind === 'Missing OUT') note(i.punch, 'No punch OUT recorded — report the time you left', 'fix');
+    else if (i.kind === 'OUT without IN') note(i.punch, 'No punch IN found for this — report the time you started', 'fix');
+    else if (i.kind === 'On shift now') note(i.punch, 'On shift now', 'now');
+  });
+  // Saved punches left unpaired only because their partner is waiting for HR.
+  const fixIds = {}; Object.keys(notes).forEach(d => notes[d].forEach(x => { if (x.id) fixIds[x.id] = 1; }));
+  buildShifts(D.punches || []).issues.forEach(i => { if ((i.kind === 'Missing OUT' || i.kind === 'OUT without IN') && !fixIds[i.punch.punchId]) note(i.punch, 'Saved — counts once the punch waiting for HR is approved', 'wait'); });
+  Object.keys(notes).forEach(d => notes[d].sort((a, b) => a.time.localeCompare(b.time)));
+  D.notes = notes;
   D.calc = calcPay(emp, shifts, { month: D.month, cfg: D.config, ded: D.deductions, add: D.additions, weekOff: D.weekOff, calDays: D.calDays });
   // Pay is shown only for months the office has released; the server sends no pay data otherwise
   const v = D.v9;
@@ -443,8 +461,9 @@ function go(t) { U.tab = t; render(); window.scrollTo({ top: t === 'home' ? 0 : 
 /* ---------- waffle calendar ---------- */
 function dayInfo(ymd) {
   const D = U.D, sh = D.shifts.filter(s => s.date === ymd && s.hours > 0), h = sh.reduce((s, x) => s + x.hours, 0);
-  const plan = (D.planned || []).filter(p => p.date === ymd);
-  return { sh, h, plan, cls: !sh.length ? '' : h <= Number(D.config.halfDayHrs || 4) ? 'half' : 'full' };
+  const plan = (D.planned || []).filter(p => p.date === ymd), notes = (D.notes || {})[ymd] || [];
+  const fix = notes.some(n => n.kind !== 'now');
+  return { sh, h, plan, notes, fix, cls: (!sh.length ? (fix ? 'pend' : '') : h <= Number(D.config.halfDayHrs || 4) ? 'half' : 'full') + (sh.length && fix ? ' attn' : '') };
 }
 function waffle() {
   const D = U.D, pr = D.periodStart && D.periodEnd ? { startDate: D.periodStart, endDate: D.periodEnd } : periodRange(D.month);
@@ -454,18 +473,20 @@ function waffle() {
   for (let ymd = pr.startDate; ymd <= pr.endDate; ymd = addDay(ymd)) {
     const dnum = Number(ymd.slice(8, 10));
     const inf = dayInfo(ymd), fut = ymd > today;
-    const lab = `${dayLbl(ymd)}: ${inf.sh.length ? inf.h.toFixed(1) + ' hours worked' : fut ? 'upcoming' : 'not worked'}${inf.plan.length ? ', shift planned' : ''}`;
+    const lab = `${dayLbl(ymd)}: ${inf.sh.length ? inf.h.toFixed(1) + ' hours worked' : inf.fix ? 'punches waiting or incomplete' : fut ? 'upcoming' : 'not worked'}${inf.sh.length && inf.fix ? ', some punches need attention' : ''}${inf.plan.length ? ', shift planned' : ''}`;
     cells += `<button class="cell ${inf.cls} ${dnum === 1 ? 'newmon' : ''} ${fut && !inf.sh.length ? 'future' : ''} ${ymd === today ? 'today' : ''} ${U.sel === ymd ? 'sel' : ''}" aria-label="${lab}" onclick="pickDay('${ymd}')"><span>${dnum}</span>${inf.plan.length ? '<i></i>' : ''}</button>`;
   }
   return `<div class="waffle" role="group" aria-label="Days in ${monLbl(D.month)}">${cells}</div>
-    <div class="legend"><span><em class="lg-full"></em>Full day</span><span><em class="lg-half"></em>Half day (4 h or less)</span><span><em class="lg-none"></em>Not worked</span><span><em class="lg-plan"></em>Shift planned</span></div>`;
+    <div class="legend"><span><em class="lg-full"></em>Full day</span><span><em class="lg-half"></em>Half day (4 h or less)</span><span><em class="lg-pend"></em>Punched — waiting or incomplete</span><span><em class="lg-none"></em>Not worked</span><span><em class="lg-plan"></em>Shift planned</span></div>`;
 }
 function pickDay(ymd) { U.sel = U.sel === ymd ? null : ymd; render(); const el = $('daybox'); if (el && U.sel) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }
 function dayBox() {
   if (!U.sel) return '';
   const inf = dayInfo(U.sel), D = U.D;
   return `<div class="day" id="daybox"><h3>${dayLbl(U.sel)}</h3>
-    ${inf.sh.map(s => `<div class="shift"><div class="t num">${s.in} – ${s.out}</div><div class="sp"></div><div class="muted">${(+s.hours).toFixed(1)} h · ${esc(D.stores[s.store] || s.store || '')}</div></div>`).join('') || '<div class="muted">No punches on this day.</div>'}
+    ${inf.sh.map(s => `<div class="shift"><div class="t num">${s.in} – ${s.out}</div><div class="sp"></div><div class="muted">${(+s.hours).toFixed(1)} h · ${esc(D.stores[s.store] || s.store || '')}</div></div>`).join('')}
+    ${inf.notes.map(n => `<div class="shift pnote ${n.kind}"><div class="t num">${n.type} ${n.time}</div><div class="sp"></div><div>${esc(n.text)}</div></div>`).join('')}
+    ${!inf.sh.length && !inf.notes.length ? '<div class="muted">No punches on this day.</div>' : ''}
     ${inf.plan.map(p => `<div class="muted" style="margin-top:6px">Planned: ${p.type === 'WEEKOFF' ? 'Week off (paid)' : p.type === 'LEAVE' ? 'Leave (unpaid)' : p.start + '–' + p.end + ' at ' + esc(p.store)}</div>`).join('')}
     ${U.sel <= todayIST() ? `<button class="btn btn-quiet" onclick="fixSheet('${U.sel}')">Report a wrong or missing punch</button>` : ''}</div>`;
 }

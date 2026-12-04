@@ -473,7 +473,8 @@ const CATS_D = ['COMPLAINT', 'UNI/HYG/TRNG', 'DISCIPLINE', 'ADVANCE', 'T-SHIRT/E
 const CATS_A = ['BONUS', 'INCENTIVE', 'Accident Coverage', 'ARREARS', 'OTHER'];
 const nowMonth = () => periodOf(new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10));
 const addDay = ymd => new Date(new Date(ymd + 'T12:00:00+05:30').getTime() + 86400000).toISOString().slice(0, 10);
-let ST = { token: store('bwc_tok'), month: store('bwc_month') || nowMonth(), tab: 'overview', day: null, branch: 'ALL', D: null, selfies: {} };
+// Always opens on the current month — a remembered old month used to hide today's punches.
+let ST = { token: store('bwc_tok'), month: nowMonth(), tab: 'overview', day: null, branch: 'ALL', D: null, selfies: {} };
 
 async function api(body, quiet) {
   const r = await fetch(API, { method: 'POST', body: JSON.stringify(Object.assign({ token: ST.token }, body)) });
@@ -512,13 +513,6 @@ async function load() {
   document.body.classList.add('loading');
   try {
     let D = await api({ action: 'bootstrap', month: ST.month });
-    // First open: if this month has nothing yet, jump to the latest month that has data
-    if (!ST.picked && !store('bwc_month')) {
-      ST.picked = true;
-      const ms = ((D.history || {}).months || []).filter(m => m < D.month), hasNow = (D.punches || []).length >= 20;
-      if (!hasNow && ms.length) { ST.month = ms[ms.length - 1]; D = await api({ action: 'bootstrap', month: ST.month }); }
-    }
-    ST.picked = true;
     ST.D = D; derive(); render();
   } finally { document.body.classList.remove('loading'); }
 }
@@ -962,19 +956,23 @@ function todayView() {
 /* ---------------- DAILY ---------------- */
 function daily() {
   const D = ST.D, b = ST.branch, day = ST.day;
-  const list = D.employees.filter(e => (e.status === 'Active' || D.byEmp[e.id].shifts.length) && (b === 'ALL' || e.branch === b));
-  const rows = list.map(e => ({ e, s: D.byEmp[e.id].shifts.filter(x => x.date === day).concat(D.byEmp[e.id].inMonth.filter(x => x.imported && x.date === day)), open: D.byEmp[e.id].issues.filter(i => i.punch.time.slice(0, 10) === day) }));
   const pending = D.punches.filter(p => p.status === 'FLAGGED' && p.time.slice(0, 10) === day);
+  // A store's list also shows anyone who punched there that day (relief staff, managers), not just its home staff.
+  const here = e => b === 'ALL' || e.branch === b || D.punches.some(p => p.empId === e.id && p.store === b && p.time.slice(0, 10) === day && p.status !== 'REJECTED');
+  const list = D.employees.filter(e => (e.status === 'Active' || D.byEmp[e.id].shifts.length) && here(e));
+  const rows = list.map(e => ({ e, s: D.byEmp[e.id].shifts.filter(x => x.date === day).concat(D.byEmp[e.id].inMonth.filter(x => x.imported && x.date === day)), open: D.byEmp[e.id].issues.filter(i => i.punch.time.slice(0, 10) === day),
+    flag: pending.filter(p => p.empId === e.id) }));
   $('#main').innerHTML = `<div class="card">
     <div class="row" style="margin-bottom:12px"><h2 style="margin:0">Daily attendance</h2><div class="sp"></div>
       <input type="date" style="width:auto" value="${day}" min="${D.periodStart || periodRange(D.month).startDate}" max="${D.periodEnd || periodRange(D.month).endDate}" onchange="ST.day=this.value;render()">
       <div style="width:200px">${branchSelect(b, "ST.branch=this.value;render()")}</div></div>
-    <p class="muted">${rows.filter(r => r.s.length || r.open.length).length} worked · ${pending.length} punch(es) waiting for review that day are not counted yet. Tap a selfie to load it.</p>
+    <p class="muted">${rows.filter(r => r.s.length || r.open.length || r.flag.length).length} punched · ${pending.length} punch(es) awaiting review that day are not counted in hours yet. Tap a selfie to load it.</p>
     <div class="scroll"><table><thead><tr><th>Employee</th><th>Store</th><th>IN</th><th>OUT</th><th class="num">Hours</th><th>Status</th><th>Selfie IN</th><th>Selfie OUT</th></tr></thead><tbody>
-    ${rows.sort((x, y) => (y.s.length + y.open.length) - (x.s.length + x.open.length) || x.e.branch.localeCompare(y.e.branch)).map(({ e, s, open }) => {
+    ${rows.sort((x, y) => (y.s.length + y.open.length + y.flag.length) - (x.s.length + x.open.length + x.flag.length) || x.e.branch.localeCompare(y.e.branch)).map(({ e, s, open, flag }) => {
       const name = `<td><b>${esc(e.name)}</b> <span class="muted">${e.id}</span></td>`;
-      if (s.length) return s.map(x => `<tr>${name}<td>${esc(branchName(x.store))}</td><td>${x.in}</td><td>${x.out}</td><td class="num">${x.hours.toFixed(2)}</td><td>${x.hours < D.config.halfDayHrs ? '<span class="tag t-warn">Half day</span>' : '<span class="tag t-ok">Present</span>'} ${x.imported ? '<span class="tag t-mute">from V9</span>' : [x.inPunch, x.outPunch].some(p => p.status === 'MANUAL') ? '<span class="tag t-mute">manual</span>' : ''}</td><td>${selfieBtn(x.inPunch)}</td><td>${selfieBtn(x.outPunch)}</td></tr>`).join('');
-      if (open.length) return open.map(i => `<tr class="click" onclick="if(event.target.tagName!=='BUTTON')showIssueDetail('${e.id}','${i.punch.punchId}')">${name}<td>${esc(branchName(i.punch.store))}</td><td>${i.punch.type === 'IN' ? i.punch.time.slice(11, 16) : '—'}</td><td>${i.punch.type === 'OUT' ? i.punch.time.slice(11, 16) : '—'}</td><td class="num muted">—</td><td><span class="tag ${i.kind === 'On shift now' ? 't-ok' : 't-bad'}">${i.kind}</span></td><td>${selfieBtn(i.punch)}</td><td></td></tr>`).join('');
+      const fl = flag.map(p => `<tr class="click" onclick="if(event.target.tagName!=='BUTTON')go('flags')">${name}<td>${esc(branchName(p.store))}</td><td>${p.type === 'IN' ? p.time.slice(11, 16) : '—'}</td><td>${p.type === 'OUT' ? p.time.slice(11, 16) : '—'}</td><td class="num muted">—</td><td><span class="tag t-warn" title="${esc(p.reason)}">Awaiting review</span></td><td>${p.type === 'IN' ? selfieBtn(p) : ''}</td><td>${p.type === 'OUT' ? selfieBtn(p) : ''}</td></tr>`).join('');
+      if (s.length || open.length) return s.map(x => `<tr>${name}<td>${esc(branchName(x.store))}</td><td>${x.in}</td><td>${x.out}</td><td class="num">${x.hours.toFixed(2)}</td><td>${x.hours < D.config.halfDayHrs ? '<span class="tag t-warn">Half day</span>' : '<span class="tag t-ok">Present</span>'} ${x.imported ? '<span class="tag t-mute">from V9</span>' : [x.inPunch, x.outPunch].some(p => p.status === 'MANUAL') ? '<span class="tag t-mute">manual</span>' : ''}</td><td>${selfieBtn(x.inPunch)}</td><td>${selfieBtn(x.outPunch)}</td></tr>`).join('') + open.map(i => `<tr class="click" onclick="if(event.target.tagName!=='BUTTON')showIssueDetail('${e.id}','${i.punch.punchId}')">${name}<td>${esc(branchName(i.punch.store))}</td><td>${i.punch.type === 'IN' ? i.punch.time.slice(11, 16) : '—'}</td><td>${i.punch.type === 'OUT' ? i.punch.time.slice(11, 16) : '—'}</td><td class="num muted">—</td><td><span class="tag ${i.kind === 'On shift now' ? 't-ok' : 't-bad'}">${i.kind}</span></td><td>${selfieBtn(i.punch)}</td><td></td></tr>`).join('') + fl;
+      if (fl) return fl;
       return `<tr>${name}<td>${esc(branchName(e.branch))}</td><td class="muted">—</td><td class="muted">—</td><td class="num muted">—</td><td><span class="tag t-mute">No punch</span></td><td></td><td></td></tr>`;
     }).join('')}</tbody></table></div></div>`;
 }
@@ -1016,7 +1014,8 @@ function flags() {
   const issueEmpsShown = issueEmps.filter(e => empMatchesQuery(e, ST.flagEmpQ));
   $('#main').innerHTML = `
   <div class="card"><h2>Flagged punches (${D.flagged.length})</h2>
-    <p class="muted" style="margin-top:-6px">Not counted in pay until approved. Approve if the selfie is the right person and they were really at work.</p>
+    <p class="muted" style="margin-top:-6px">Not counted in pay until approved. Approve if the selfie is the right person and they were really at work. Approving a near-miss face also teaches the app that face, so the same person is flagged less often.</p>
+    ${(() => { const lr = D.flagged.filter(faceOnlyFlag); return lr.length ? `<div class="note" style="margin-bottom:10px"><b>${lr.length}</b> of these are flagged <i>only</i> because the face narrowly missed the photo on file (score ≤ 0.65) — the live head-turn check passed, GPS was inside the store fence, one face in view. <button class="btn g" style="margin-left:6px" onclick="approveFaceOnly()">Approve all ${lr.length}</button><div class="muted" style="font-size:12px;margin-top:4px">They are marked with a green "face-only" tag below — skim the selfies first if you like.</div></div>` : ''; })()}
     <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(340px,1fr))">
     ${D.flagged.map(p => { const e = D.emp[p.empId] || { name: p.name };
       return `<div class="card"><div class="flag">
@@ -1024,7 +1023,7 @@ function flags() {
           ${e.faceSelfieId ? `<div class="muted" style="font-size:11px;margin:6px 0 2px">Photo on file</div><div class="selfie" id="sf_ref_${p.punchId}" onclick="thumb('ref_${p.punchId}','${e.faceSelfieId}')">Tap to load photo on file</div>` : ''}</div>
         <div><div class="row"><b>${esc(e.name)}</b><span class="muted">${p.empId}</span></div>
           <div class="muted" style="margin-top:4px">${p.type} · ${fmtDT_(p.time)}</div>
-          <div style="margin-top:6px"><span class="tag t-warn">${esc(p.reason)}</span></div>
+          <div style="margin-top:6px"><span class="tag t-warn">${esc(p.reason)}</span>${faceOnlyFlag(p) ? ' <span class="tag t-ok">face-only</span>' : ''}</div>
           ${p.liveness ? `<div class="muted" style="margin-top:4px;font-size:12px">Face check: ${esc(liveTxt(p.liveness))}</div>` : ''}
           <div class="muted" style="margin-top:6px">Nearest: ${esc(branchName(p.store))}${p.distanceM !== '' ? ' · ' + p.distanceM + ' m' : ''}${p.accuracyM !== '' ? ' · GPS ±' + p.accuracyM + ' m' : ''}</div>
           ${p.lat !== '' ? `<div style="margin-top:4px"><a href="https://maps.google.com/?q=${p.lat},${p.lng}" target="_blank" rel="noopener">Open in Maps</a></div>` : ''}
@@ -1054,6 +1053,21 @@ function flags() {
 function liveTxt(s) { try { const l = JSON.parse(s); if (l.method === 'fallback') return 'not passed after retries — photo punch (stamped with time + GPS)' + (l.done && l.done.length ? '' : ', asked ' + (l.asked || []).join(' → ')); return (l.method === 'facemesh' ? 'asked ' + l.asked.join(' → ') + ', did ' + (l.done.join(' → ') || 'nothing') : 'not available on this phone') + (l.faces > 1 ? ', ' + l.faces + ' faces' : ''); } catch (e) { return s; } }
 async function thumb(pid, sid) { if (!sid) return; const el = $('#sf_' + pid); el.textContent = 'Loading…'; try { el.innerHTML = `<img src="${await loadSelfie(sid)}">`; } catch (e) { el.textContent = e.message; } }
 function review(id, d) { act({ action: 'reviewPunch', punchId: id, decision: d }, d === 'approve' ? 'Approved' : 'Rejected'); }
+// Low-risk flag: the ONLY reason is a near-miss face score, and the live check fully passed with one face in view.
+function faceOnlyFlag(p) {
+  const parts = String(p.reason || '').split('; ').filter(Boolean);
+  if (!parts.length || !parts.every(r => { const m = /^Face did not match photo on file \(score ([\d.]+)/.exec(r); return m && Number(m[1]) <= 0.65; })) return false;
+  try { const l = JSON.parse(p.liveness); return l.method === 'facemesh' && (l.faces || 1) <= 1 && Array.isArray(l.asked) && l.asked.length > 0 && (l.done || []).join() === l.asked.join(); } catch (e) { return false; }
+}
+let approvingAll = false;
+async function approveFaceOnly() {
+  if (approvingAll) return;
+  const ids = ST.D.flagged.filter(faceOnlyFlag).map(p => p.punchId);
+  if (!ids.length || !confirm(`Approve ${ids.length} punch(es) flagged only for a near-miss face? They will count in pay, and those faces are learned as extra references.`)) return;
+  approvingAll = true;
+  try { const r = await act({ action: 'approvePunches', punchIds: ids }); toast(`Approved ${r.approved}` + (r.skipped ? ` · ${r.skipped} already reviewed by someone else` : '') + (r.learned ? ` · ${r.learned} face(s) learned` : '')); }
+  catch (e) { /* act already showed the error */ } finally { approvingAll = false; }
+}
 function manualDialog(empId, type, ref) {
   const D = ST.D; const base = ref ? ref.slice(0, 11) + (type === 'OUT' ? '' : '') : ST.day + 'T';
   const def = ref ? (type === 'OUT' ? new Date(new Date(ref).getTime() + 9 * 3600000) : new Date(ref)) : null;
@@ -1130,7 +1144,7 @@ function editEmp(id) {
     ${id ? `<div style="margin-top:12px"><b>Face ID for punch check</b>
       <div class="row" style="margin-top:4px">${e.faceDescriptor ? `<span class="tag t-ok">Enrolled${e.faceEnrolledAt ? ' · ' + fmtD_(String(e.faceEnrolledAt).slice(0, 10)) : ''}${String(e.faceEnrolledBy || '').indexOf('(self') >= 0 ? ' · self, first punch' : ''}</span>` : '<span class="tag t-bad">Not enrolled yet — their first punch will auto-enroll it and show up flagged for your review</span>'}
       <button class="btn" onclick="enrollFaceDialog('${id}')">${e.faceDescriptor ? 'Re-enroll' : 'Enroll'} face photo</button></div>
-      <p class="muted" style="margin-top:4px">Every future punch is checked against this photo; a different face is refused, not just flagged. If a self-enrolled photo turns out to be the wrong person, re-enroll here to replace it.</p></div>` : ''}
+      <p class="muted" style="margin-top:4px">Every future punch is checked against this photo; a different face is recorded but flagged for your review. If a self-enrolled photo turns out to be the wrong person, re-enroll here to replace it.</p></div>` : ''}
     <div style="margin-top:12px"><b>Plans shifts for</b> <span class="muted">(managers only — needs “Can punch at any store” = Yes)</span>
       <div class="chips" id="f_mgr">${D.stores.filter(s => s.active === 'Yes').map(s => { const on = String(e.mgrStores || '').split(',').includes(s.code); return `<label class="chip"><input type="checkbox" value="${s.code}" ${on ? 'checked' : ''}> ${esc(s.name)}</label>`; }).join('')}</div></div><p class="muted">Every change is written to the Audit sheet (who, when, old → new).</p>
     <button class="btn y" onclick="saveEmp(${id ? 'false' : 'true'})">Save</button>`);

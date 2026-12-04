@@ -10,6 +10,20 @@
 const AUDIT_COUNTED_ = ['ACCEPTED', 'APPROVED', 'MANUAL'];   // must match COUNTED in admin.html / me.html
 const AUDIT_MAX_SHIFT_MS_ = 24 * 3600000;                   // must match MAX_SHIFT_MS / OPEN_SHIFT_MAX_H
 
+// Same pairing as buildShifts in admin.html / me.html.
+function auditPair_(ps, statuses) {
+  const now = Date.now();
+  const list = ps.filter(p => statuses.indexOf(p.status) >= 0).sort((a, b) => Number(a.epoch) - Number(b.epoch));
+  const shifts = [], issues = []; let open = null;
+  list.forEach(p => {
+    if (p.type === 'IN') { if (open) issues.push({ kind: 'Missing OUT', p: open }); open = p; }
+    else if (open && Number(p.epoch) - Number(open.epoch) <= AUDIT_MAX_SHIFT_MS_) { shifts.push({ i: open, o: p, h: (Number(p.epoch) - Number(open.epoch)) / 3600000 }); open = null; }
+    else issues.push({ kind: 'OUT without IN', p });
+  });
+  if (open) issues.push({ kind: now - Number(open.epoch) > AUDIT_MAX_SHIFT_MS_ ? 'Missing OUT' : 'On shift now', p: open });
+  return { shifts, issues };
+}
+
 function auditAttendance() {
   const now = Date.now();
   const thisMonth = Utilities.formatDate(new Date(now), TZ, 'yyyy-MM');
@@ -44,17 +58,7 @@ function auditAttendance() {
   // ---- 2. Per employee: pair exactly like the pages do, then again counting FLAGGED, and compare ----
   const byEmp = {};
   all.forEach(p => { const ep = Number(p.epoch); if (isFinite(ep) && ep >= from - AUDIT_MAX_SHIFT_MS_) (byEmp[p.empId] = byEmp[p.empId] || []).push(p); });
-  const pair = (ps, statuses) => {
-    const list = ps.filter(p => statuses.indexOf(p.status) >= 0).sort((a, b) => Number(a.epoch) - Number(b.epoch));
-    const shifts = [], issues = []; let open = null;
-    list.forEach(p => {
-      if (p.type === 'IN') { if (open) issues.push({ kind: 'Missing OUT', p: open }); open = p; }
-      else if (open && Number(p.epoch) - Number(open.epoch) <= AUDIT_MAX_SHIFT_MS_) { shifts.push({ i: open, o: p, h: (Number(p.epoch) - Number(open.epoch)) / 3600000 }); open = null; }
-      else issues.push({ kind: 'OUT without IN', p });
-    });
-    if (open) issues.push({ kind: now - Number(open.epoch) > AUDIT_MAX_SHIFT_MS_ ? 'Missing OUT' : 'On shift now', p: open });
-    return { shifts, issues };
-  };
+  const pair = auditPair_;
   const flagReasons = {};
   Object.keys(byEmp).forEach(id => {
     if (isTest_(id) && !(empById[id] && empById[id].status === 'Active')) return;
@@ -127,4 +131,65 @@ function auditAttendance() {
   sh.getRange(summary.length, 1, 1, 9).setFontWeight('bold');
   sh.setFrozenRows(summary.length);
   Logger.log('Attendance audit: ' + out.length + ' rows. ' + JSON.stringify(kinds) + ' · hours hidden behind flags: ' + Math.round(hrs * 10) / 10 + ' · flag reasons: ' + JSON.stringify(flagReasons));
+}
+
+/* ============================== REPAIR: corrections approved before v36 ==============================
+ * Before v36, approving a CORRECTION / MISSED_PUNCHOUT request added manual punches without removing the wrong
+ * ones, so many approved days still show 0 h. These replay what v36 now does at approval time.
+ *   previewCorrectionRepair()  — changes NOTHING; writes the "Correction Repair" tab: every approved request of
+ *                                the last 60 days, the punches that would be superseded, and that day's hours
+ *                                before → after.
+ *   applyCorrectionRepair()    — does exactly what the preview lists: marks those punches REJECTED with a note
+ *                                "Superseded by <kind> <requestId> (was <old status> <type>)". Nothing is deleted;
+ *                                approving a punch in Admin → Review brings it back.
+ * Requests are replayed oldest first, so where two corrections cover the same day the newer one wins.
+ */
+function previewCorrectionRepair() { return correctionRepair_(false); }
+function applyCorrectionRepair() { return correctionRepair_(true); }
+
+function correctionRepair_(apply) {
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const since = iso_(new Date(Date.now() - 60 * 864e5));
+    const reqs = rows_('Requests').filter(r => r.status === 'APPROVED' && (r.kind === 'CORRECTION' || r.kind === 'MISSED_PUNCHOUT') && String(r.decidedAt) >= since)
+      .sort((a, b) => String(a.decidedAt).localeCompare(String(b.decidedAt)));
+    const all = rows_('Punches');
+    const status = all.map(r => r.status);           // simulated statuses as the replay goes
+    const out = []; let changed = 0, hrsBefore = 0, hrsAfter = 0;
+    const dayHours = (empId, fromEp, toEp) => {
+      const ps = all.map((r, i) => Object.assign({}, r, { status: status[i] })).filter(r => r.empId === empId && Number(r.epoch) >= fromEp - AUDIT_MAX_SHIFT_MS_ && Number(r.epoch) <= toEp + AUDIT_MAX_SHIFT_MS_);
+      return auditPair_(ps, AUDIT_COUNTED_).shifts.filter(s => Number(s.i.epoch) >= fromEp - 3 * 3600000 && Number(s.i.epoch) <= toEp).reduce((t, s) => t + s.h, 0);
+    };
+    reqs.forEach(q => {
+      let w; try { w = correctionWindow_(q); } catch (e) { return; }
+      if (!isFinite(w.inEp) || !isFinite(w.outEp)) { out.push([q.requestId, q.kind, q.empId, q.name, '', 'SKIPPED: unreadable request data', '', '', '']); return; }
+      const mine = all.map((r, i) => i).filter(i => String(all[i].reviewNote).indexOf(q.requestId) >= 0 && status[i] !== 'REJECTED');
+      if (!mine.length) { out.push([q.requestId, q.kind, q.empId, q.name, String(q.data).slice(0, 60), 'SKIPPED: no manual punch from this request found', '', '', '']); return; }
+      const keep = w.keep.concat(mine.map(i => all[i].punchId));
+      const hit = all.map((r, i) => i).filter(i => all[i].empId === q.empId && status[i] !== 'REJECTED' && keep.indexOf(all[i].punchId) < 0 && Number(all[i].epoch) >= w.from && Number(all[i].epoch) <= w.to);
+      const before = dayHours(q.empId, w.inEp, w.outEp);
+      hit.forEach(i => { status[i] = 'REJECTED'; });
+      const after = dayHours(q.empId, w.inEp, w.outEp);
+      if (!hit.length) return;   // nothing in the way — this approval already worked
+      changed += hit.length; hrsBefore += before; hrsAfter += after;
+      out.push([q.requestId, q.kind, q.empId, q.name, String(new Date(w.inEp).toISOString()).slice(0, 10),
+        hit.map(i => all[i].type + ' ' + String(all[i].time).slice(11, 16) + ' ' + all[i].status).join(', '),
+        Math.round(before * 100) / 100, Math.round(after * 100) / 100, apply ? 'APPLIED' : 'preview']);
+      if (apply) {
+        const when = iso_(new Date());
+        hit.forEach(i => updateObj_('Punches', i, { status: 'REJECTED', reviewedBy: 'repair', reviewedAt: when,
+          reviewNote: (all[i].reviewNote ? all[i].reviewNote + '; ' : '') + 'Superseded by ' + q.kind + ' ' + q.requestId + ' (was ' + all[i].status + ' ' + all[i].type + ')' }));
+      }
+    });
+    if (apply && changed) audit_('repair', 'applyCorrectionRepair', changed + ' punches superseded across ' + out.filter(r => r[8] === 'APPLIED').length + ' requests');
+    const ss = ss_(); let sh = ss.getSheetByName('Correction Repair');
+    if (!sh) sh = ss.insertSheet('Correction Repair'); else sh.clear();
+    const head = [[apply ? 'APPLIED ' + iso_(new Date()) : 'PREVIEW ' + iso_(new Date()) + ' — nothing changed. Run applyCorrectionRepair to do this.', '', '', '', '', '', '', '', ''],
+      ['', 'Punches to supersede: ' + changed, 'Hours on these days: ' + (Math.round(hrsBefore * 10) / 10) + ' → ' + (Math.round(hrsAfter * 10) / 10), '', '', '', '', '', ''],
+      ['Request', 'Kind', 'WAFF ID', 'Name', 'Day', 'Punches superseded', 'Day hours before', 'Day hours after', 'State']];
+    const rowsOut = head.concat(out);
+    sh.getRange(1, 1, rowsOut.length, 9).setNumberFormat('@').setValues(rowsOut.map(r => r.map(v => String(v))));
+    sh.getRange(3, 1, 1, 9).setFontWeight('bold'); sh.setFrozenRows(3);
+    Logger.log((apply ? 'APPLIED: ' : 'PREVIEW: ') + changed + ' punches across ' + out.filter(r => !String(r[5]).startsWith('SKIPPED')).length + ' requests · hours ' + hrsBefore.toFixed(1) + ' → ' + hrsAfter.toFixed(1));
+  } finally { lock.releaseLock(); }
 }

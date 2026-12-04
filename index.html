@@ -538,7 +538,8 @@ async function login() {
   $('b-login').disabled = true;
   try {
     const st = await api({ action: 'staffStatus', id, pin });
-    S = { id: st.id, pin, name: st.name, next: st.next, ch: st.challenge, best: null, gpsError: '', missed: st.missedPunch || null, hasFace: !!st.hasFace };
+    S = { id: st.id, pin, name: st.name, next: st.next, ch: st.challenge, best: null, gpsError: '', missed: st.missedPunch || null, hasFace: !!st.hasFace,
+          openSince: st.openSince, shortMin: st.shortShiftMin || 20, confirmShort: false };
     S.fails = 0; $('b-photo').classList.add('hide'); $('b-photo').disabled = false; $('b-photo').innerHTML = 'Still not working? Punch with a photo<small>புகைப்படத்துடன் பதிவு செய்யவும் — HR சரிபார்ப்பார்</small>';
     $('hello').textContent = 'Hi ' + st.name.split(' ')[0] + ' 👋';
     $('state').innerHTML = st.next === 'OUT'
@@ -637,6 +638,18 @@ function checkFailed(msg, opts) {
 
 async function startCheck() {
   const myGen = gen;   // if logout() runs before this resolves, a stale continuation must not touch S, the DOM, or send a punch
+  // An OUT minutes after the IN is nearly always a retry after a false "not saved" — ask before recording it.
+  if (S.next === 'OUT' && S.openSince && !S.confirmShort) {
+    const mins = Math.max(0, Math.round((Date.now() - new Date(S.openSince).getTime()) / 60000));
+    if (mins < S.shortMin) {
+      if (!confirm(`You punched IN at ${fmtTime(S.openSince)}, ${mins} min ago — that is already saved.\n\nAre you leaving work now? (OK = Punch OUT now, Cancel = keep my IN)\n\n${fmtTime(S.openSince)} மணிக்கு IN பதிவாகிவிட்டது. இப்போது வேலையை விட்டு செல்கிறீர்களா?`)) {
+        $('state').innerHTML = `Your <b>Punch IN</b> at <b>${fmtTime(S.openSince)}</b> is saved — nothing more to do. Punch OUT when you leave.<br><span class="muted">உங்கள் IN பதிவாகியுள்ளது — செல்லும்போது OUT செய்யவும்</span>`;
+        $('b-punch').innerHTML = 'Done · Log out<small>வெளியேறு</small>'; $('b-punch').onclick = logout;
+        return;
+      }
+      S.confirmShort = true;
+    }
+  }
   err('e-punch'); $('b-punch').disabled = true; $('b-photo').disabled = true;
   $('b-punch').innerHTML = 'Follow the instructions on camera<small>திரையில் உள்ள அறிவுறுத்தல்களைப் பின்பற்றவும்</small>';
   let live;
@@ -724,8 +737,8 @@ function stampPhoto(c) {
 
 async function sendPunch(myGen, live, selfie, faceDescriptor) {
   $('b-punch').innerHTML = 'Saving… <small>சேமிக்கப்படுகிறது</small>';
-  const best = S.best; const myId = S.id, myPin = S.pin, myNonce = S.ch.nonce; stopDevices();
-  const punchBody = { action: 'punch', id: myId, pin: myPin, nonce: myNonce, liveness: live, selfie, faceDescriptor,
+  const best = S.best; const myId = S.id, myPin = S.pin, myNonce = S.ch.nonce, myNext = S.next, sentAt = Date.now(); stopDevices();
+  const punchBody = { action: 'punch', id: myId, pin: myPin, nonce: myNonce, liveness: live, selfie, faceDescriptor, confirmShort: !!S.confirmShort,
     lat: best ? best.lat : null, lng: best ? best.lng : null, acc: best ? best.accuracy : null, gpsError: S.gpsError, ua: navigator.userAgent };
   try {
     let r;
@@ -745,6 +758,20 @@ async function sendPunch(myGen, live, selfie, faceDescriptor) {
     showResult(r);
   } catch (e) {
     if (myGen !== gen) return;   // the employee already logged out while this punch was in flight — the new session's screen isn't this error's to show
+    // A dropped connection or timeout often hides a punch that DID save. Ask the server before saying "Not saved" —
+    // otherwise the employee punches again and that retry gets recorded as the opposite type.
+    if (!/^LOCK_BUSY/.test(e.message)) {
+      $('b-punch').innerHTML = 'Checking whether it was saved… <small>சரிபார்க்கிறது</small>';
+      try {
+        const st = await api({ action: 'staffStatus', id: myId, pin: myPin });
+        const lp = st.lastPunch;
+        if (myGen !== gen) return;
+        if (lp && lp.type === myNext && Math.abs(lp.epoch - sentAt) < 180000) {
+          return showResult({ type: lp.type, time: lp.time, status: lp.status, reason: lp.reason, store: '', distanceM: null });
+        }
+      } catch (e2) { /* could not check — fall through to the error */ }
+      if (myGen !== gen) return;
+    }
     err('e-punch', 'Not saved: ' + e.message.replace(/^LOCK_BUSY:\s*/, '') + ' · பதிவு ஆகவில்லை');
     $('b-photo').classList.add('hide');
     $('b-punch').innerHTML = 'Log in again<small>மீண்டும் உள்நுழையவும்</small>'; $('b-punch').disabled = false; $('b-punch').onclick = logout;

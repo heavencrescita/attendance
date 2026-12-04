@@ -41,6 +41,21 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
 - Face-id model: full 68-point landmarks (tiny only as a download fallback), detector input 416, warmed
   up right after loading. Same settings in index/manager/admin so references and punches line up.
 
+## Attendance fixes — v36 (built 2026-12-04, NOT yet deployed)
+- Approving a CORRECTION / MISSED_PUNCHOUT now supersedes the wrong punches in that window first
+  (`correctionWindow_` / `supersedePunches_`: status REJECTED, note "Superseded by <kind> <requestId> (was …)",
+  reversible by approving in Review), then adds the manual punches. Approvals made before v36 are fixed by
+  `previewCorrectionRepair()` → check the "Correction Repair" tab → `applyCorrectionRepair()` (AttendanceAudit.js,
+  run from the editor; idempotent).
+- A live-checked punch whose face narrowly missed (score ≤ `FACE_SAMPLE_MAX` 0.65) stores its descriptor in
+  `FaceSamples`; when HR approves it (single or the Review tab's "Approve all face-only flags") it is learned as a
+  reference (`learnFace_`, anchor kept, cap 5). `approvePunches` action = bulk approve under a lock.
+- An OUT within `SHORT_SHIFT_MIN` (20) of the IN needs `confirmShort` — index.html asks "Are you leaving now?".
+  On a punch error, index.html calls `staffStatus` (now returns `lastPunch`) and shows the punch as saved if it landed.
+- My BWC (`portal_`) and admin open on the current month. My BWC marks days with waiting/incomplete punches
+  (striped cell + notes in the day box); the admin daily view lists flagged punches as "Awaiting review" and
+  includes anyone who punched at the selected store.
+
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
   use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side
