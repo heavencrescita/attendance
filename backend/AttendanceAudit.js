@@ -134,8 +134,11 @@ function auditAttendance() {
 }
 
 /* ============================== REPAIR: corrections approved before v36 ==============================
- * Before v36, approving a CORRECTION / MISSED_PUNCHOUT request added manual punches without removing the wrong
- * ones, so many approved days still show 0 h. These replay what v36 now does at approval time.
+ * Before v36, approving a CORRECTION request added manual punches without removing the wrong ones, so many
+ * approved days still show 0 h. These replay what approval now does: only machine punches (ACCEPTED / FLAGGED) in
+ * the window are replaced, never APPROVED / MANUAL ones; corrections over 20 h are skipped (typos); and a request
+ * is skipped if replacing would LOWER that day's hours — a repair only ever adds hours back. (Missed punch-outs
+ * replace nothing, so they are not part of this.)
  *   previewCorrectionRepair()  — changes NOTHING; writes the "Correction Repair" tab: every approved request of
  *                                the last 60 days, the punches that would be superseded, and that day's hours
  *                                before → after.
@@ -151,7 +154,7 @@ function correctionRepair_(apply) {
   const lock = LockService.getScriptLock(); lock.waitLock(30000);
   try {
     const since = iso_(new Date(Date.now() - 60 * 864e5));
-    const reqs = rows_('Requests').filter(r => r.status === 'APPROVED' && (r.kind === 'CORRECTION' || r.kind === 'MISSED_PUNCHOUT') && String(r.decidedAt) >= since)
+    const reqs = rows_('Requests').filter(r => r.status === 'APPROVED' && r.kind === 'CORRECTION' && String(r.decidedAt) >= since)
       .sort((a, b) => String(a.decidedAt).localeCompare(String(b.decidedAt)));
     const all = rows_('Punches');
     const status = all.map(r => r.status);           // simulated statuses as the replay goes
@@ -167,19 +170,27 @@ function correctionRepair_(apply) {
       let w; try { w = correctionWindow_(q); } catch (e) { return; }
       if (!isFinite(w.inEp) || !isFinite(w.outEp)) { out.push([q.requestId, q.kind, q.empId, q.name, '', '', 'SKIPPED: unreadable request data', '', '', '', '', '', '']); return; }
       const mine = all.map((r, i) => i).filter(i => String(all[i].reviewNote).indexOf(q.requestId) >= 0 && status[i] !== 'REJECTED');
+      if (w.long) { out.push([q.requestId, q.kind, q.empId, q.name, iso_(new Date(w.inEp)).slice(0, 10), hm(iso_(new Date(w.inEp))) + '–' + hm(iso_(new Date(w.outEp))), 'SKIPPED: over ' + CORRECTION_MAX_H + ' h — likely a typo, left as is', '', '', '', '', '', '']); return; }
       if (!mine.length) { out.push([q.requestId, q.kind, q.empId, q.name, String(q.data).slice(0, 60), '', 'SKIPPED: no manual punch from this request found', '', '', '', '', '', '']); return; }
       const keep = w.keep.concat(mine.map(i => all[i].punchId));
-      const hit = all.map((r, i) => i).filter(i => all[i].empId === q.empId && status[i] !== 'REJECTED' && keep.indexOf(all[i].punchId) < 0 && Number(all[i].epoch) >= w.from && Number(all[i].epoch) <= w.to);
+      const hit = all.map((r, i) => i).filter(i => all[i].empId === q.empId && SUPERSEDABLE_.indexOf(status[i]) >= 0 && keep.indexOf(all[i].punchId) < 0 && Number(all[i].epoch) >= w.from && Number(all[i].epoch) <= w.to);
       const shBefore = dayShifts(q.empId, w.inEp, w.outEp), before = sumH(shBefore);
+      const was = hit.map(i => status[i]);
       hit.forEach(i => { status[i] = 'REJECTED'; });
       const shAfter = dayShifts(q.empId, w.inEp, w.outEp), after = sumH(shAfter);
       if (!hit.length) return;   // nothing in the way — this approval already worked
+      if (after < before - 0.05) {   // a repair must only ever add hours back — anything else is left for HR to look at
+        hit.forEach((i, k) => { status[i] = was[k]; });
+        dropped++;
+        out.push([q.requestId, q.kind, q.empId, q.name, iso_(new Date(w.inEp)).slice(0, 10), hm(iso_(new Date(w.inEp))) + '–' + hm(iso_(new Date(w.outEp))),
+          'SKIPPED: would lose hours (' + before.toFixed(1) + ' → ' + after.toFixed(1) + ') — left as is', Math.round(before * 100) / 100, fmtShifts(shBefore), '', '', 'check by hand', '']);
+        return;
+      }
       changed += hit.length; hrsBefore += before; hrsAfter += after;
-      if (after < before - 0.05) dropped++;
       out.push([q.requestId, q.kind, q.empId, q.name, iso_(new Date(w.inEp)).slice(0, 10), hm(iso_(new Date(w.inEp))) + '–' + hm(iso_(new Date(w.outEp))),
         hit.map(i => all[i].type + ' ' + String(all[i].time).slice(11, 16) + ' ' + all[i].status).join(', '),
         Math.round(before * 100) / 100, fmtShifts(shBefore), Math.round(after * 100) / 100, fmtShifts(shAfter),
-        after < before - 0.05 ? 'FEWER HOURS — check' : after > before + 0.05 ? 'more hours' : 'same', apply ? 'APPLIED' : 'preview']);
+        after > before + 0.05 ? 'more hours' : 'same', apply ? 'APPLIED' : 'preview']);
       if (apply) {
         const when = iso_(new Date());
         hit.forEach(i => updateObj_('Punches', i, { status: 'REJECTED', reviewedBy: 'repair', reviewedAt: when,
@@ -190,11 +201,11 @@ function correctionRepair_(apply) {
     const ss = ss_(); let sh = ss.getSheetByName('Correction Repair');
     if (!sh) sh = ss.insertSheet('Correction Repair'); else sh.clear();
     const head = [[apply ? 'APPLIED ' + iso_(new Date()) : 'PREVIEW ' + iso_(new Date()) + ' — nothing changed. Run applyCorrectionRepair to do this.', '', '', '', '', '', '', '', '', '', '', '', ''],
-      ['', 'Punches to supersede: ' + changed, 'Hours on these days: ' + (Math.round(hrsBefore * 10) / 10) + ' → ' + (Math.round(hrsAfter * 10) / 10), 'Rows with fewer hours: ' + dropped, '', '', '', '', '', '', '', '', ''],
+      ['', 'Punches to supersede: ' + changed, 'Hours on these days: ' + (Math.round(hrsBefore * 10) / 10) + ' → ' + (Math.round(hrsAfter * 10) / 10), 'Skipped because they would lose hours: ' + dropped, '', '', '', '', '', '', '', '', ''],
       ['Request', 'Kind', 'WAFF ID', 'Name', 'Day', 'Approved times', 'Punches superseded', 'Hours before', 'Shifts before', 'Hours after', 'Shifts after', 'Change', 'State']];
     const rowsOut = head.concat(out);
     sh.getRange(1, 1, rowsOut.length, 13).setNumberFormat('@').setValues(rowsOut.map(r => r.map(v => String(v))));
     sh.getRange(3, 1, 1, 13).setFontWeight('bold'); sh.setFrozenRows(3);
-    Logger.log((apply ? 'APPLIED: ' : 'PREVIEW: ') + changed + ' punches across ' + out.filter(r => !String(r[6]).startsWith('SKIPPED')).length + ' requests · hours ' + hrsBefore.toFixed(1) + ' → ' + hrsAfter.toFixed(1) + ' · rows with fewer hours: ' + dropped);
+    Logger.log((apply ? 'APPLIED: ' : 'PREVIEW: ') + changed + ' punches across ' + out.filter(r => !String(r[6]).startsWith('SKIPPED')).length + ' requests · hours ' + hrsBefore.toFixed(1) + ' → ' + hrsAfter.toFixed(1) + ' · skipped (would lose hours): ' + dropped);
   } finally { lock.releaseLock(); }
 }

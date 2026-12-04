@@ -375,27 +375,28 @@ function learnFace_(empId, desc) {
   updateObj_('Employees', ei, { faceDescriptor: JSON.stringify(next) });
   return true;
 }
-// The punches an approved CORRECTION / MISSED_PUNCHOUT request replaces.
-//  CORRECTION (worked inT–outT on date): every punch from 30 min before the start to 30 min after the end —
-//    e.g. a lost morning IN whose evening OUT was saved as IN, or an IN + a retry "OUT" minutes later.
-//  MISSED_PUNCHOUT (IN with no OUT): every punch after that IN up to 30 min past the reported OUT — e.g. the
-//    evening "IN" that was really the OUT. The IN itself is kept.
+// The punches an approved request replaces.
+//  CORRECTION (worked inT–outT on date): the machine punches (ACCEPTED / FLAGGED) from 30 min before the start to
+//    30 min after the end — e.g. a lost morning IN whose evening OUT was saved as IN, or an IN + a retry "OUT".
+//  MISSED_PUNCHOUT only adds the OUT; it replaces nothing (from > to).
+// `long`: the shift works out over CORRECTION_MAX_H — almost always a typo (an OUT before the IN wraps to the next
+// day), so approval refuses it rather than touching the next day's punches.
+const CORRECTION_MAX_H = 20;
+const SUPERSEDABLE_ = ['ACCEPTED', 'FLAGGED'];   // never undo what HR already decided (APPROVED / MANUAL)
 function correctionWindow_(q) {
   const d = JSON.parse(q.data || '{}'), M = 30 * 60000;
-  if (q.kind === 'CORRECTION') {
-    const inEp = new Date(d.date + 'T' + d.inT + ':00+05:30').getTime(); let outEp = new Date(d.date + 'T' + d.outT + ':00+05:30').getTime();
-    if (outEp <= inEp) outEp += 864e5;   // finished after midnight
-    return { inEp, outEp, from: inEp - M, to: outEp + M, keep: [] };
-  }
-  const inEp = new Date(d.inTime).getTime(); let outEp = new Date(d.date + 'T' + d.outT + ':00+05:30').getTime();
-  if (outEp <= inEp) outEp += 864e5;
-  return { inEp, outEp, from: inEp + 1, to: outEp + M, keep: [String(d.punchId || '')] };
+  const inEp = q.kind === 'CORRECTION' ? new Date(d.date + 'T' + d.inT + ':00+05:30').getTime() : new Date(d.inTime).getTime();
+  let outEp = new Date(d.date + 'T' + d.outT + ':00+05:30').getTime();
+  if (outEp <= inEp) outEp += 864e5;   // finished after midnight
+  const long = outEp - inEp > CORRECTION_MAX_H * 3600000;
+  if (q.kind === 'CORRECTION') return { inEp, outEp, long, from: inEp - M, to: outEp + M, keep: [] };
+  return { inEp, outEp, long, from: Infinity, to: -Infinity, keep: [String(d.punchId || '')] };
 }
 // Marks an employee's non-rejected punches in [fromEp, toEp] as REJECTED, noting why and their old status so
 // HR can see (and undo by approving) them. Returns the punchIds changed. Caller holds the script lock.
 function supersedePunches_(empId, fromEp, toEp, keepIds, note, user) {
   const all = rows_('Punches'), hit = [];
-  all.forEach((r, i) => { const ep = Number(r.epoch); if (r.empId === empId && r.status !== 'REJECTED' && keepIds.indexOf(r.punchId) < 0 && ep >= fromEp && ep <= toEp) hit.push(i); });
+  all.forEach((r, i) => { const ep = Number(r.epoch); if (r.empId === empId && SUPERSEDABLE_.indexOf(r.status) >= 0 && keepIds.indexOf(r.punchId) < 0 && ep >= fromEp && ep <= toEp) hit.push(i); });
   const when = iso_(new Date());
   hit.forEach(i => updateObj_('Punches', i, { status: 'REJECTED', reviewedBy: user, reviewedAt: when,
     reviewNote: (all[i].reviewNote ? all[i].reviewNote + '; ' : '') + note + ' (was ' + all[i].status + ' ' + all[i].type + ')' }));
@@ -1293,9 +1294,11 @@ function reviewRequest_(p) {
   // then the manual punches are added. See correctionWindow_ for exactly which punches are replaced.
   if (ok && (q.kind === 'CORRECTION' || q.kind === 'MISSED_PUNCHOUT')) {
     const w = correctionWindow_(q);
+    if (w.long) throw new Error('This works out to a ' + ((w.outEp - w.inEp) / 3600000).toFixed(1) + ' h shift (' + iso_(new Date(w.inEp)).slice(5, 16).replace('T', ' ') + ' → ' +
+      iso_(new Date(w.outEp)).slice(5, 16).replace('T', ' ') + ') — probably a typo in the times. Reject it and add the right punches with "+ Add a manual punch".');
     const lock = LockService.getScriptLock(); lock.waitLock(20000);
     try {
-      supersedePunches_(q.empId, w.from, w.to, w.keep, 'Superseded by ' + q.kind + ' ' + q.requestId, who.user);
+      if (q.kind === 'CORRECTION') supersedePunches_(q.empId, w.from, w.to, w.keep, 'Superseded by ' + q.kind + ' ' + q.requestId, who.user);
       if (q.kind === 'CORRECTION') {
         const note = 'Staff correction ' + q.requestId + ': ' + d.reason;
         addManualPunch_({ token: p.token, empId: q.empId, type: 'IN', time: iso_(new Date(w.inEp)), note, store: p.store });
