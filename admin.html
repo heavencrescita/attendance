@@ -41,6 +41,7 @@ main{max-width:1280px;margin:0 auto;padding:20px}
 .col .cv{font-size:11px;color:var(--ink);font-weight:600;margin-bottom:3px;white-space:nowrap}.col .ck{font-size:11px;color:var(--muted);margin-top:4px;white-space:nowrap;height:14px}
 .heat{border-collapse:separate;border-spacing:2px}.heat th,.heat td{padding:0;border:0;text-align:center;font-size:11px}.heat th{font-weight:600;line-height:1.15;padding:2px 0;min-width:24px}.heat th span{font-weight:400;color:var(--muted)}.heat th.we{color:var(--c2)}
 .heat td:first-child,.heat th:first-child{text-align:left;padding-right:10px;font-size:12.5px}.heat td.hc{width:24px;height:24px;border-radius:4px;background:rgba(26,159,160,var(--a));color:var(--ink)}.heat td.hc.bad{background:rgba(180,35,43,var(--a))}
+.heat td.hc.pend{background:repeating-linear-gradient(135deg,#fbe3b0 0 4px,#fff6e2 4px 8px);color:#8a5a00;font-weight:700}.heat td.hc.hasp{position:relative}.heat td.hc.hasp::after{content:'';position:absolute;top:0;right:0;border-style:solid;border-width:0 7px 7px 0;border-color:transparent #e39b00 transparent transparent;border-top-right-radius:4px}.heat .lgp{display:inline-block;width:14px;height:10px;vertical-align:-1px;background:repeating-linear-gradient(135deg,#fbe3b0 0 3px,#fff6e2 3px 6px);border-radius:2px}
 .heat tr.tot td{color:var(--muted);font-weight:600;padding-top:4px}.heat td.num{padding-left:8px}
 
 .two{grid-template-columns:1.4fr 1fr}@media(max-width:900px){.two{grid-template-columns:1fr}}
@@ -848,9 +849,26 @@ function monthView() {
   const prD = D.periodStart && D.periodEnd ? { startDate: D.periodStart, endDate: D.periodEnd } : periodRange(D.month);
   const days = []; for (let d = prD.startDate; d <= prD.endDate; d = addDay(d)) days.push(d);
   const hb = {}; shifts.forEach(s => { const k = s.store || s.emp.branch; const byDate = (hb[k] = hb[k] || {}); (byDate[s.date] = byDate[s.date] || new Set()).add(s.emp.id); });
+  // People who punched at a store on a day but have no paid shift there (IN waiting for review, Missing OUT, OUT with no
+  // IN…). The calendar only counts finished, counted shifts, so these days used to show up blank as if nobody worked.
+  const pend = {}, issueOf = {};
+  D.issues.forEach(i => { issueOf[i.punch.punchId] = i.kind; });
+  const addP = (p, why) => { const e = D.emp[p.empId]; if (!e) return; const k = p.store || e.branch, d = String(p.time).slice(0, 10);
+    if (d < prD.startDate || d > prD.endDate || (hb[k] && hb[k][d] && hb[k][d].has(p.empId))) return;
+    const m = ((pend[k] = pend[k] || {})[d] = pend[k][d] || {}); (m[p.empId] = m[p.empId] || { e, why: [], punches: [] }); if (m[p.empId].why.indexOf(why) < 0) m[p.empId].why.push(why); m[p.empId].punches.push(p); };
+  D.punches.forEach(p => {
+    if (p.type === 'IN' && p.status === 'FLAGGED') addP(p, 'IN waiting for review');
+    else if (p.type === 'IN' && COUNTED.includes(p.status)) addP(p, issueOf[p.punchId] === 'On shift now' ? 'on shift now' : issueOf[p.punchId] ? 'no punch OUT' : 'shift counted as 0 h');
+    else if (p.type === 'OUT' && issueOf[p.punchId] === 'OUT without IN') addP(p, 'no punch IN');
+  });
+  ST._pend = pend;
+  const pendN = (k, d) => (pend[k] && pend[k][d]) ? Object.keys(pend[k][d]).length : 0;
+  const pendWhy = (k, d) => { const m = (pend[k] || {})[d] || {}, c = {}; Object.values(m).forEach(x => x.why.forEach(w => { c[w] = (c[w] || 0) + 1; })); return Object.keys(c).map(w => c[w] + ' ' + w).join(', '); };
+  Object.keys(pend).forEach(k => { hb[k] = hb[k] || {}; });
   const hbRows = Object.keys(hb).sort((a, b) => branchName(a).localeCompare(branchName(b)));
   const hmax = Math.max(1, ...hbRows.flatMap(k => Object.values(hb[k]).map(set => set.size)));
   const dayTot = days.map(d => new Set(shifts.filter(s => s.date === d).map(s => s.emp.id)).size);
+  const pendDay = days.map(d => { const ids = new Set(); Object.keys(pend).forEach(k => Object.keys((pend[k] || {})[d] || {}).forEach(id => ids.add(id))); return ids.size; });
   // open issues by day — unresolved Missing-OUT / OUT-without-IN punches (never "On shift now", never already reviewed)
   const openIssues = (D.issues || []).filter(i => i.kind !== 'On shift now' && !(i.punch.reviewedBy || i.punch.reviewNote) && i.punch.time.slice(0, 10) >= prD.startDate && i.punch.time.slice(0, 10) <= prD.endDate);
   ST._shifts = shifts; ST._openIssues = openIssues;
@@ -898,10 +916,10 @@ function monthView() {
     </div>
   </div>
   <div class="card" style="margin-top:14px"><div class="row"><h2 style="margin:0">Staffing calendar · people on shift each day</h2><div class="sp"></div>
-    <span class="lg">fewer <span class="ramp"></span> more</span></div>
+    <span class="lg heat"><span class="lgp"></span> / ◥ punched, not counted yet</span><span class="lg">fewer <span class="ramp"></span> more</span></div>
     <div class="scroll" style="margin-top:8px"><table class="heat"><thead><tr><th>Branch</th>${days.map(d => `<th class="${[0, 6].includes(wd(d)) ? 'we' : ''}">${Number(d.slice(8))}<br><span>${'SMTWTFS'[wd(d)]}</span></th>`).join('')}<th class="num">Avg/day</th></tr></thead><tbody>
-    ${hbRows.map(k => { const tot = days.reduce((s, d) => s + (hb[k][d] ? hb[k][d].size : 0), 0); return `<tr><td><b>${esc(branchName(k))}</b></td>${days.map(d => { const v = hb[k][d] ? hb[k][d].size : 0; return `<td class="hc" style="--a:${v ? (0.18 + 0.82 * v / hmax).toFixed(2) : 0};cursor:pointer" onclick="showStaffDay('${k}','${d}')" title="${esc(branchName(k))} · ${d}: ${v} staff worked — click for details">${v || ''}</td>`; }).join('')}<td class="num">${(tot / days.length).toFixed(1)}</td></tr>`; }).join('')}
-    <tr class="tot"><td>All branches</td>${dayTot.map((v, i) => `<td style="cursor:pointer" onclick="showStaffDay('ALL','${days[i]}')" title="${days[i]}: ${v} staff worked — click for details">${v}</td>`).join('')}<td class="num">${(dayTot.reduce((a, b) => a + b, 0) / days.length).toFixed(1)}</td></tr>
+    ${hbRows.map(k => { const tot = days.reduce((s, d) => s + (hb[k][d] ? hb[k][d].size : 0), 0); return `<tr><td><b>${esc(branchName(k))}</b></td>${days.map(d => { const v = hb[k][d] ? hb[k][d].size : 0, n = pendN(k, d); return `<td class="hc${!v && n ? ' pend' : v && n ? ' hasp' : ''}" style="--a:${v ? (0.18 + 0.82 * v / hmax).toFixed(2) : 0};cursor:pointer" onclick="showStaffDay('${k}','${d}')" title="${esc(branchName(k))} · ${d}: ${v} staff worked${n ? ` · ${n} more punched but not counted (${pendWhy(k, d)})` : ''} — click for details">${v || (n ? n : '')}</td>`; }).join('')}<td class="num">${(tot / days.length).toFixed(1)}</td></tr>`; }).join('')}
+    <tr class="tot"><td>All branches</td>${dayTot.map((v, i) => `<td style="cursor:pointer${pendDay[i] ? ';color:#8a5a00' : ''}" onclick="showStaffDay('ALL','${days[i]}')" title="${days[i]}: ${v} staff worked${pendDay[i] ? ` · ${pendDay[i]} more punched but not counted` : ''} — click for details">${v}${pendDay[i] ? `<br><small>+${pendDay[i]}</small>` : ''}</td>`).join('')}<td class="num">${(dayTot.reduce((a, b) => a + b, 0) / days.length).toFixed(1)}</td></tr>
     </tbody></table></div></div>
   <div class="card" style="margin-top:14px"><div class="row"><h2 style="margin:0">Open issues by day · unresolved Missing OUT / broken shifts</h2><div class="sp"></div>
     <span class="lg">fewer <span class="ramp"></span> more</span></div>
@@ -945,11 +963,16 @@ function showIssueDetail(empId, punchId) {
 }
 function showStaffDay(branch, date) {
   const list = (ST._shifts || []).filter(s => (branch === 'ALL' || (s.store || s.emp.branch) === branch) && s.date === date).sort((a, b) => a.in.localeCompare(b.in));
+  const pl = []; Object.keys(ST._pend || {}).forEach(k => { if (branch !== 'ALL' && k !== branch) return; Object.values((ST._pend[k] || {})[date] || {}).forEach(x => pl.push(Object.assign({ k }, x))); });
   openDrawer(`<div class="row"><h2 style="margin:0">${branch === 'ALL' ? 'All branches' : esc(branchName(branch))} · ${date}</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
     <p class="muted" style="margin-top:6px">${list.length} shift(s) · ${new Set(list.map(s => s.emp.id)).size} unique staff</p>
     <div class="scroll" style="margin-top:8px"><table><thead><tr><th>Employee</th>${branch === 'ALL' ? '<th>Branch</th>' : ''}<th>IN</th><th>OUT</th><th class="num">Hours</th></tr></thead><tbody>
-    ${list.map(s => `<tr><td><b>${esc(s.emp.name)}</b> <span class="muted">${s.emp.id}</span></td>${branch === 'ALL' ? `<td>${esc(branchName(s.store || s.emp.branch))}</td>` : ''}<td>${s.in}</td><td>${s.out}</td><td class="num">${s.hours.toFixed(2)}</td></tr>`).join('') || `<tr><td colspan="${branch === 'ALL' ? 4 : 3}" class="muted">No shifts recorded</td></tr>`}
-    </tbody></table></div>`);
+    ${list.map(s => `<tr><td><b>${esc(s.emp.name)}</b> <span class="muted">${s.emp.id}</span></td>${branch === 'ALL' ? `<td>${esc(branchName(s.store || s.emp.branch))}</td>` : ''}<td>${s.in}</td><td>${s.out}</td><td class="num">${s.hours.toFixed(2)}</td></tr>`).join('') || `<tr><td colspan="${branch === 'ALL' ? 4 : 3}" class="muted">No paid shifts recorded</td></tr>`}
+    </tbody></table></div>
+    ${pl.length ? `<h3 style="margin:16px 0 4px">Punched but not counted yet · ${pl.length}</h3><p class="muted" style="margin:0 0 6px;font-size:12.5px">These people punched here but have no paid shift for the day. Fix them in Review, then they count.</p>
+    <div class="scroll"><table><thead><tr><th>Employee</th>${branch === 'ALL' ? '<th>Branch</th>' : ''}<th>Why</th><th>Punches</th></tr></thead><tbody>
+    ${pl.map(x => `<tr class="click" onclick="closeDrawer();go('flags')"><td><b>${esc(x.e.name)}</b> <span class="muted">${x.e.id}</span></td>${branch === 'ALL' ? `<td>${esc(branchName(x.k))}</td>` : ''}<td><span class="tag t-warn">${esc(x.why.join(', '))}</span></td><td>${x.punches.map(p => `${p.type} ${String(p.time).slice(11, 16)}${p.status === 'FLAGGED' ? ' <span class="muted" title="' + esc(p.reason) + '">(flagged)</span>' : ''}`).join(' · ')}</td></tr>`).join('')}
+    </tbody></table></div>` : ''}`);
 }
 function showIssueDay(branch, date) {
   const list = (ST._openIssues || []).filter(i => (branch === 'ALL' || (i.punch.store || i.emp.branch) === branch) && i.punch.time.slice(0, 10) === date);
