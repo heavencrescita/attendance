@@ -156,7 +156,7 @@ function punch_(p) {
   // selfie — tagged LOCK_BUSY so the client can retry automatically instead of the employee just seeing an
   // error and possibly walking away with their punch never recorded.
   try { lock.waitLock(10000); } catch (e) { throw new Error('LOCK_BUSY: The server was busy for a moment — please tap Punch again.'); }
-  let rowNum, type, when, result, punchId;
+  let rowNum, type, when, result, punchId, forgot = null;
   try {
     const now = Date.now();
     const cfg = config_();
@@ -166,6 +166,18 @@ function punch_(p) {
     }
     const open = openShift_(emp.id, now);
     type = open ? 'OUT' : 'IN';
+    // "Leaving now, but forgot to punch IN": record a real OUT and send the reported start to HR as a CORRECTION
+    // request. Before this the end-of-shift punch became an IN and the whole shift was lost.
+    if (!open && p.forgotIn) {
+      if (!/^\d{2}:\d{2}$/.test(String(p.startT || ''))) throw new Error('Enter the time you started work');
+      const today = Utilities.formatDate(new Date(now), TZ, 'yyyy-MM-dd');
+      let stEp = new Date(today + 'T' + p.startT + ':00+05:30').getTime();
+      if (stEp >= now) stEp -= 864e5;
+      if (now - stEp > CORRECTION_MAX_H * 3600000) throw new Error('That start time is more than ' + CORRECTION_MAX_H + ' hours ago — check it and log in again');
+      if (last && last.status !== 'REJECTED' && Number(last.epoch) >= stEp)
+        throw new Error('Your last punch was at ' + Utilities.formatDate(new Date(Number(last.epoch)), TZ, 'dd MMM HH:mm') + ' — your start time must be after that. Log in again.');
+      type = 'OUT'; forgot = { stEp, startT: p.startT };
+    }
     if (open && now - Number(open.epoch) < SHORT_SHIFT_MIN * 60000 && !p.confirmShort) {
       throw new Error('Your punch IN at ' + Utilities.formatDate(new Date(Number(open.epoch)), TZ, 'HH:mm') + ' is already saved — nothing more to do. ' +
         'If you really are leaving now, log in again and confirm. · உங்கள் IN ஏற்கனவே பதிவாகியுள்ளது');
@@ -198,6 +210,8 @@ function punch_(p) {
     else if (acc === null || acc > Number(cfg.goodAccuracyM)) { status = 'FLAGGED'; reason = 'Weak GPS'; }
     if (!live.ok) { reason = reason ? reason + '; ' + live.reason : live.reason; status = 'FLAGGED'; }
     if (faceReason) { reason = reason ? reason + '; ' + faceReason : faceReason; status = 'FLAGGED'; }
+    if (forgot) forgot.why = reason;   // everything wrong with the punch itself, before the forgot-IN note
+    if (forgot) reason = (reason ? reason + '; ' : '') + 'Forgot to punch IN — start ' + forgot.startT + ' sent to HR';
 
     when = new Date(now);
     punchId = 'P' + now.toString(36).toUpperCase() + Math.floor(Math.random() * 1296).toString(36).toUpperCase();
@@ -224,8 +238,8 @@ function punch_(p) {
       const note = 'Selfie not saved: ' + (err && err.message || err);
       const reasonCol = SHEETS.Punches.indexOf('reason') + 1, statusCol = SHEETS.Punches.indexOf('status') + 1;
       const sh = sheet_('Punches');
-      sh.getRange(rowNum, reasonCol).setValue(reason ? reason + '; ' + note : note);
-      if (status === 'ACCEPTED') sh.getRange(rowNum, statusCol).setValue('FLAGGED');
+      sh.getRange(rowNum, reasonCol).setValue(result.reason ? result.reason + '; ' + note : note);
+      if (result.status === 'ACCEPTED') sh.getRange(rowNum, statusCol).setValue('FLAGGED');
     } catch (err2) { /* note-writing itself failed — punch row is still safe, just without the extra comment */ }
   }
   if (autoEnrollDescriptor) {
@@ -240,6 +254,18 @@ function punch_(p) {
   }
   if (learnDescriptor && result.status === 'ACCEPTED') {
     try { learnFace_(emp.id, learnDescriptor); } catch (err) { /* learning is a bonus — never let it affect the punch */ }
+  }
+  if (forgot) {
+    // Approving it (Requests tab) supersedes this app OUT and adds manual IN + OUT, like any correction.
+    const outT = Utilities.formatDate(when, TZ, 'HH:mm');
+    const note = 'Forgot to punch IN — punched OUT with the app at ' + outT + ' (' + punchId + (result.status !== 'ACCEPTED' ? ', ' + result.status + ': ' + forgot.why : '') + ')';
+    try {
+      const requestId = 'Q' + Date.now().toString(36).toUpperCase() + Math.floor(Math.random() * 1296).toString(36).toUpperCase();
+      appendObj_('Requests', { requestId, empId: emp.id, name: emp.name, kind: 'CORRECTION', status: 'PENDING', createdAt: iso_(when),
+        data: JSON.stringify({ date: Utilities.formatDate(new Date(forgot.stEp), TZ, 'yyyy-MM-dd'), inT: forgot.startT, outT, reason: note.slice(0, 300), forgotIn: punchId }) });
+      audit_(emp.id, 'staffRequest', 'CORRECTION (forgot IN) ' + forgot.startT + '–' + outT + ' ' + punchId);
+      result.forgotRequest = forgot.startT;
+    } catch (err) { result.forgotRequest = ''; result.reason = (result.reason || '') + ' · start time not sent — use "Fix my attendance"'; }
   }
   if (sampleDescriptor) {
     try { appendObj_('FaceSamples', { punchId, empId: emp.id, descriptor: JSON.stringify(roundDesc_(sampleDescriptor)), createdAt: iso_(when) }); } catch (err) { /* same */ }
@@ -1201,7 +1227,7 @@ function portal_(p) {
   const emp = checkPin_(p.id, p.pin);
   const v9All = rows_('V9Ref').filter(r => r.empId === emp.id);
   const imp = rows_('ImportedShifts').filter(r => r.empId === emp.id);
-  const allP = rows_('Punches').filter(r => r.empId === emp.id);
+  const everyP = rows_('Punches'), allP = everyP.filter(r => r.empId === emp.id);
   const nowM = periodOf_(today_());
   const months = [...new Set(v9All.map(r => r.month).concat(imp.map(r => r.month), allP.map(r => periodOf_(String(r.time).slice(0, 10))), [nowM]))].filter(x => /^\d{4}-\d{2}$/.test(x)).sort();
   // Pay is only shown for months the admin has released; attendance is always shown
@@ -1220,6 +1246,7 @@ function portal_(p) {
   return { ok: true, month, months, paid, released: open, releasedAt: open ? rel[month].releasedAt : '', periodStart: pb.startDate, periodEnd: pb.endDate, calDays: payrollCalDays_(month), config: config_(), stores, profile: prof, history: hist,
     punches: allP.filter(r => Number(r.epoch) >= start && Number(r.epoch) < end).map(r => ({ punchId: r.punchId, empId: r.empId, type: r.type, time: r.time, epoch: r.epoch, store: r.store, status: r.status, reason: r.reason })),
     importedShifts: imp.filter(r => r.month === month),
+    handoverIns: handoverIns_(everyP, allP, start, end),
     deductions: open ? rows_('Deductions').filter(r => r.empId === emp.id && r.month === month).map(r => ({ category: r.category, amount: r.amount, note: r.note, empId: r.empId })) : [],
     additions: open ? rows_('Additions').filter(r => r.empId === emp.id && r.month === month).map(r => ({ category: r.category, amount: r.amount, note: r.note, empId: r.empId })) : [],
     weekOff: open ? rows_('WeekOff').filter(r => r.empId === emp.id && r.month === month) : [],
@@ -1227,6 +1254,29 @@ function portal_(p) {
     planned: rows_('Shifts').filter(s => s.empId === emp.id && periodOf_(s.date) === month && s.status !== 'CANCELLED').map(s => ({ date: s.date, type: s.type || 'WORK', start: s.start, end: s.end, store: stores[s.store] || s.store, status: s.status })),
     requests: rows_('Requests').filter(r => r.empId === emp.id).slice(-20).reverse().map(r => ({ requestId: r.requestId, kind: r.kind, data: r.data, status: r.status, createdAt: r.createdAt, decisionNote: r.decisionNote }))
   };
+}
+// The 3 pm handover rule (admin.html applyPmHandoverCap_) cuts an outgoing employee's paid time to 15 min after the
+// next shift's IN at the same store. My BWC can't see other people's punches, so send just the start times it needs:
+// other staff's shift INs (IN paired with an OUT, counted statuses) from 15:00 to 16:59 at stores and dates where this
+// employee has punches. No names or IDs.
+function handoverIns_(everyP, mine, from, to) {
+  const COUNT = ['ACCEPTED', 'APPROVED', 'MANUAL'], inWin = r => Number(r.epoch) >= from && Number(r.epoch) < to;
+  const dates = {}, stores = {}; mine.filter(inWin).forEach(r => { dates[String(r.time).slice(0, 10)] = 1; stores[r.store] = 1; });
+  const me = mine.length ? mine[0].empId : '', by = {};
+  everyP.forEach(r => { if (r.empId !== me && !isTest_(r.empId) && COUNT.indexOf(r.status) >= 0 && inWin(r)) (by[r.empId] = by[r.empId] || []).push(r); });
+  const out = [];
+  Object.keys(by).forEach(id => {
+    let open = null;
+    by[id].sort((a, b) => Number(a.epoch) - Number(b.epoch)).forEach(r => {
+      if (r.type === 'IN') { open = r; return; }
+      if (open && Number(r.epoch) - Number(open.epoch) <= OPEN_SHIFT_MAX_H * 3600000) {
+        const d = String(open.time).slice(0, 10), hm = String(open.time).slice(11, 16);
+        if (dates[d] && stores[open.store] && hm >= '15:00' && hm < '17:00') out.push({ store: open.store, date: d, in: hm });
+      }
+      open = null;
+    });
+  });
+  return out;
 }
 function staffRequest_(p) {
   const emp = checkPin_(p.id, p.pin);
@@ -1452,6 +1502,13 @@ function releaseMonth_(p) {
     }
     if (i >= 0) throw new Error(month + ' is already released');
     let have = rows_('V9Ref').filter(r => r.month === month).length;
+    if (!have && !p.ackOpen) {
+      // Hours still waiting on HR are left out of an app payslip for good once it is released — make that a conscious choice.
+      const flagged = rows_('Punches').filter(r => r.status === 'FLAGGED' && !isTest_(r.empId) && periodOf_(String(r.time).slice(0, 10)) === month).length;
+      const reqs = rows_('Requests').filter(r => r.status === 'PENDING' && !isTest_(r.empId) && (r.kind === 'CORRECTION' || r.kind === 'MISSED_PUNCHOUT') &&
+        periodOf_(String((JSON.parse(r.data || '{}').date) || '')) === month).length;
+      if (flagged || reqs) throw new Error(month + ' still has ' + flagged + ' flagged punch(es) and ' + reqs + ' pending correction request(s). Review them first, or confirm you want to release anyway.');
+    }
     if (!have) {
       const rows = (Array.isArray(p.rows) ? p.rows : []).filter(r => /^WAFF-\d{3,}$/.test(String(r.empId || '')) && !isTest_(r.empId));
       if (!rows.length) throw new Error('No payroll figures for ' + month + ' — open the month in Payroll first');

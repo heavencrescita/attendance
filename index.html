@@ -46,7 +46,7 @@ button:disabled{opacity:.45}
 .result h2{margin:10px 0 4px;font-size:24px}
 .okc{background:var(--okbg);color:var(--ok)}.warnc{background:var(--warnbg);color:var(--warn)}
 .err{background:var(--badbg);color:var(--bad);border-radius:10px;padding:10px 12px;margin-top:12px;font-size:14px;display:none}
-.hide{display:none}
+.hide{display:none!important}
 .foot{text-align:center;font-size:12px;color:var(--muted);margin-top:8px}
 .strip{width:100%;border-radius:10px;margin-top:12px}
 .shc h3{margin:0 0 2px;font-size:17px}
@@ -93,6 +93,17 @@ textarea{width:100%;font-size:16px;padding:10px 12px;border:2px solid var(--line
         <div class="err" id="e-missed"></div>
       </div>
       <span class="chg hide" id="missedLink" onclick="document.getElementById('missedForm').classList.remove('hide')">Report it now →</span>
+    </div>
+    <div class="card hide" id="forgotCard">
+      <span class="chg" id="forgotLink" onclick="openForgot()">Leaving now, but forgot to punch IN? →<br><span class="muted" style="font-weight:400">IN செய்ய மறந்து, இப்போது கிளம்புகிறீர்களா?</span></span>
+      <div id="forgotForm" class="hide">
+        <b>Punch OUT now and tell us when you started</b>
+        <div class="muted" style="font-size:13px;margin-bottom:6px">Your punch OUT is saved now. Sarah approves your start time. · OUT இப்போது பதிவாகும், தொடங்கிய நேரத்தை Sarah அங்கீகரிப்பார்</div>
+        <label for="f-in">What time did you start work? <span>வேலை தொடங்கிய நேரம்</span></label>
+        <input id="f-in" type="time">
+        <div class="ans"><button class="g" type="button" onclick="closeForgot()">Back</button><button class="y" type="button" onclick="useForgot()">Punch OUT</button></div>
+        <div class="err" id="e-forgot"></div>
+      </div>
     </div>
     <div class="card" id="wrongCard">
       <div id="wrongForm" class="hide">
@@ -575,7 +586,7 @@ async function login() {
   try {
     const st = await api({ action: 'staffStatus', id, pin });
     S = { id: st.id, pin, name: st.name, next: st.next, ch: st.challenge, best: null, gpsError: '', missed: st.missedPunch || null, hasFace: !!st.hasFace,
-          openSince: st.openSince, shortMin: st.shortShiftMin || 20, confirmShort: false };
+          openSince: st.openSince, shortMin: st.shortShiftMin || 20, confirmShort: false, forgotIn: false, startT: '' };
     S.fails = 0; $('b-photo').classList.add('hide'); $('b-photo').disabled = false; $('b-photo').innerHTML = 'Still not working? Punch with a photo<small>புகைப்படத்துடன் பதிவு செய்யவும் — HR சரிபார்ப்பார்</small>';
     $('hello').textContent = 'Hi ' + st.name.split(' ')[0] + ' 👋';
     $('state').innerHTML = st.next === 'OUT'
@@ -583,6 +594,7 @@ async function login() {
       : `You are not punched in. Tapping below will record <b>Punch IN</b> now.<br><span class="muted">கீழே அழுத்தினால் Punch IN பதிவாகும்</span>`;
     $('b-punch').innerHTML = (st.next === 'OUT' ? 'Start face check · Punch OUT' : 'Start face check · Punch IN') + '<small>முக சரிபார்ப்பைத் தொடங்கவும்</small>';
     $('missedCard').classList.toggle('hide', !S.missed);
+    $('forgotCard').classList.toggle('hide', st.next !== 'IN'); closeForgot();
     document.getElementById('wrongForm').classList.add('hide'); document.getElementById('wrongLink').classList.remove('hide');
     document.getElementById('w-date').value = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
     document.getElementById('w-in').value = ''; document.getElementById('w-out').value = ''; document.getElementById('w-why').value = ''; err('e-wrong');
@@ -595,6 +607,33 @@ async function login() {
     loadShifts();
   } catch (e) { err('e-login', e.message); }
   finally { $('b-login').disabled = false; }
+}
+
+// No open shift, but the employee is leaving: without this the end-of-shift punch was saved as an IN and the whole
+// shift was lost. Record a real Punch OUT now and send the start time to HR as a correction request.
+function openForgot() { $('forgotForm').classList.remove('hide'); $('forgotLink').classList.add('hide'); err('e-forgot'); $('f-in').value = ''; }
+function closeForgot() {
+  $('forgotForm').classList.add('hide'); $('forgotLink').classList.remove('hide'); $('forgotLink').onclick = openForgot;
+  $('forgotLink').innerHTML = 'Leaving now, but forgot to punch IN? →<br><span class="muted" style="font-weight:400">IN செய்ய மறந்து, இப்போது கிளம்புகிறீர்களா?</span>';
+  if (S.forgotIn) {   // back to a normal Punch IN
+    S.forgotIn = false; S.startT = ''; S.next = 'IN';
+    $('state').innerHTML = `You are not punched in. Tapping below will record <b>Punch IN</b> now.<br><span class="muted">கீழே அழுத்தினால் Punch IN பதிவாகும்</span>`;
+    $('b-punch').innerHTML = 'Start face check · Punch IN<small>முக சரிபார்ப்பைத் தொடங்கவும்</small>';
+  }
+}
+function useForgot() {
+  const t = $('f-in').value;
+  if (!/^\d{2}:\d{2}$/.test(t)) return err('e-forgot', 'Enter the time you started · தொடங்கிய நேரத்தை உள்ளிடவும்');
+  const now = Date.now(), today = new Date(now + 5.5 * 3600000).toISOString().slice(0, 10);
+  let st = new Date(today + 'T' + t + ':00+05:30').getTime(); if (st >= now) st -= 864e5;
+  const h = (now - st) / 3600000;
+  if (h > 20) return err('e-forgot', `That is ${h.toFixed(0)} hours ago — check the time · நேரத்தை சரிபார்க்கவும்`);
+  S.forgotIn = true; S.startT = t; S.next = 'OUT';
+  $('forgotForm').classList.add('hide'); $('forgotLink').classList.remove('hide');
+  $('forgotLink').innerHTML = 'Cancel — I am starting work now<br><span class="muted" style="font-weight:400">ரத்து — இப்போது வேலை தொடங்குகிறேன்</span>';
+  $('forgotLink').onclick = closeForgot;
+  $('state').innerHTML = `Started at <b>${t}</b>${new Date(st + 5.5 * 3600000).toISOString().slice(0, 10) !== today ? ' yesterday' : ''} (Sarah will approve). Tapping below will record <b>Punch OUT</b> now.<br><span class="muted">கீழே அழுத்தினால் Punch OUT பதிவாகும்</span>`;
+  $('b-punch').innerHTML = 'Start face check · Punch OUT<small>முக சரிபார்ப்பைத் தொடங்கவும்</small>';
 }
 
 function startGps() {
@@ -778,7 +817,7 @@ function stampPhoto(c) {
 async function sendPunch(myGen, live, selfie, faceDescriptor) {
   $('b-punch').innerHTML = 'Saving… <small>சேமிக்கப்படுகிறது</small>';
   const best = S.best; const myId = S.id, myPin = S.pin, myNonce = S.ch.nonce, myNext = S.next, sentAt = Date.now(); stopDevices();
-  const punchBody = { action: 'punch', id: myId, pin: myPin, nonce: myNonce, liveness: live, selfie, faceDescriptor, confirmShort: !!S.confirmShort,
+  const punchBody = { action: 'punch', id: myId, pin: myPin, nonce: myNonce, liveness: live, selfie, faceDescriptor, confirmShort: !!S.confirmShort, forgotIn: !!S.forgotIn, startT: S.startT || '',
     lat: best ? best.lat : null, lng: best ? best.lng : null, acc: best ? best.accuracy : null, gpsError: S.gpsError, ua: navigator.userAgent };
   try {
     let r;
@@ -824,7 +863,8 @@ function showResult(r) {
   $('r-icon').textContent = ok ? '✅' : '🕓';
   $('r-title').textContent = `${S.name || ''} · ${r.type === 'IN' ? 'Punch IN' : 'Punch OUT'} · ${fmtDay(r.time)}, ${fmtTime(r.time)}`;
   $('r-sub').innerHTML = ok ? 'Recorded · பதிவு செய்யப்பட்டது' : 'Recorded, sent to your manager for review<br>மேலாளர் சரிபார்ப்புக்கு அனுப்பப்பட்டது';
-  $('r-detail').textContent = (r.duplicate ? 'Already recorded a moment ago. ' : '') + (r.store ? r.store + (r.distanceM != null ? ` · ${r.distanceM} m away` : '') : '') + (ok ? '' : (r.reason ? ' · ' + r.reason : ''));
+  $('r-detail').textContent = (r.duplicate ? 'Already recorded a moment ago. ' : '') + (r.store ? r.store + (r.distanceM != null ? ` · ${r.distanceM} m away` : '') : '') + (ok ? '' : (r.reason ? ' · ' + r.reason : ''))
+    + (r.forgotRequest ? ` · Your start time ${r.forgotRequest} was sent to Sarah — the shift counts once she approves it. · தொடங்கிய நேரம் Sarah-க்கு அனுப்பப்பட்டது` : '');
   show('s-result');
   let n = 15; $('r-auto').textContent = `Closing in ${n}s`;
   autoTimer = setInterval(() => { n--; $('r-auto').textContent = `Closing in ${n}s`; if (n <= 0) logout(); }, 1000);

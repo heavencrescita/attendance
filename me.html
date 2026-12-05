@@ -311,8 +311,11 @@ function calcPay(e, shifts, ctx) {
   const duty = Number(e.duty) || 9, plan = Number(e.plan) || 0;
   const worked = shifts.filter(x => x.hours > 0);
   const clockH = worked.reduce((s, x) => s + x.hours, 0);
-  const halfDays = worked.filter(x => x.hours <= halfH).length;
-  const days = worked.length - 0.5 * halfDays;
+  // Days are counted per DATE, not per shift: a split shift or a repeated tap (IN 15:02 · OUT 15:04 · IN 15:06 …)
+  // used to add an extra ½ day. A date whose shifts total halfDayHrs or less counts as ½ day.
+  const dayH = {}; worked.forEach(x => { dayH[x.date] = (dayH[x.date] || 0) + x.hours; });
+  const workDates = Object.keys(dayH), halfDays = workDates.filter(d => dayH[d] <= halfH).length;
+  const days = workDates.length - 0.5 * halfDays;
   const eligible = e.woEligible !== 'No';
   const woMax = e.woDays === '' || e.woDays == null ? Number(cfg.weekOffsPerMonth || 4) : Number(e.woDays);
   const rate = eligible ? plan / (calDays * duty) : (Number(e.dailyRate) || plan / calDays) / duty;
@@ -340,7 +343,7 @@ function calcPay(e, shifts, ctx) {
   const dedT = ded.reduce((s, x) => s + Number(x.amount), 0), addT = add.reduce((s, x) => s + Number(x.amount), 0);
   const gross = base + otPay + addT - dedT;
   const net = active ? excelRound(gross / 10) * 10 : 0;
-  return { workH: clockH, days, halfDays, calDays, workDays, rate, creditDays, creditSource, creditH, eligible, base, otH, otPay, basis,
+  return { workH: clockH, days, halfDays, workDates: workDates.length, calDays, workDays, rate, creditDays, creditSource, creditH, eligible, base, otH, otPay, basis,
     ded, add, dedT, addT, gross, net, payable: Math.max(0, net), carry: Math.max(0, -net) };
 }
 function inr(n) { return Math.round(n).toLocaleString('en-IN'); }
@@ -392,10 +395,27 @@ async function load(month) {
   const D = await api({ action: 'portal', id: U.id, pin: U.pin, month });
   U.D = D; derive(); render();
 }
+// 3 pm handover — same rule as admin payroll (applyPmHandoverCap_ in admin.html): a shift ending 15:00–16:59 is paid
+// only to 15 min after the next shift's IN at the same store that day. The server sends those IN times (no names).
+const toMins_ = hm => { const m = /^(\d{2}):(\d{2})/.exec(hm || ''); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+const hhmm_ = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+function applyHandoverMine_(shifts, ins) {
+  shifts.forEach(s => {
+    if (s.imported) return;
+    const outMins = toMins_(s.out);
+    if (outMins == null || outMins < 900 || outMins >= 1020) return;
+    let earliest = null;
+    (ins || []).forEach(o => { if (o.store !== s.store || o.date !== s.date) return; const m = toMins_(o.in); if (m != null && m >= 900 && m < outMins && (earliest == null || m < earliest)) earliest = m; });
+    if (earliest == null) return;
+    const cap = Math.min(outMins, earliest + 15);
+    if (cap < outMins) { s.clockH = s.hours; s.hours = Math.max(0, s.hours - (outMins - cap) / 60); s.pmCapped = { paidTo: hhmm_(cap), nextIn: hhmm_(earliest) }; }
+  });
+}
 function derive() {
   const D = U.D, e = D.profile;
   const shifts = buildShifts(D.punches).shifts.filter(s => periodOf(s.date) === D.month).concat(importedShifts(D.importedShifts || []))
     .sort((a, b) => (a.date + a.in).localeCompare(b.date + b.in));
+  applyHandoverMine_(shifts, D.handoverIns);
   // A month taken from the payroll workbook is paid on the terms of that month
   const v0 = D.v9, emp = Object.assign({}, e);
   if (v0 && v0.plan !== '' && v0.plan != null) Object.assign(emp, { payType: v0.payType || e.payType, plan: Number(v0.plan), duty: Number(v0.duty) || e.duty, woEligible: v0.woEligible || e.woEligible, woDays: v0.woDays === '' ? e.woDays : v0.woDays, dailyRate: Number(v0.dailyRate) || 0, status: v0.status || e.status });
@@ -484,7 +504,7 @@ function dayBox() {
   if (!U.sel) return '';
   const inf = dayInfo(U.sel), D = U.D;
   return `<div class="day" id="daybox"><h3>${dayLbl(U.sel)}</h3>
-    ${inf.sh.map(s => `<div class="shift"><div class="t num">${s.in} – ${s.out}</div><div class="sp"></div><div class="muted">${(+s.hours).toFixed(1)} h · ${esc(D.stores[s.store] || s.store || '')}</div></div>`).join('')}
+    ${inf.sh.map(s => `<div class="shift"><div class="t num">${s.in} – ${s.out}</div><div class="sp"></div><div class="muted">${(+s.hours).toFixed(1)} h · ${esc(D.stores[s.store] || s.store || '')}</div></div>${s.pmCapped ? `<div class="shift pnote wait"><div class="t num">Paid to ${s.pmCapped.paidTo}</div><div class="sp"></div><div>The next shift started at ${s.pmCapped.nextIn}, so time after a 15-min handover is not paid (${(+s.clockH).toFixed(1)} h clocked). Ask your manager if you stayed on duty.</div></div>` : ''}`).join('')}
     ${inf.notes.map(n => `<div class="shift pnote ${n.kind}"><div class="t num">${n.type} ${n.time}</div><div class="sp"></div><div>${esc(n.text)}</div></div>`).join('')}
     ${!inf.sh.length && !inf.notes.length ? '<div class="muted">No punches on this day.</div>' : ''}
     ${inf.plan.map(p => `<div class="muted" style="margin-top:6px">Planned: ${p.type === 'WEEKOFF' ? 'Week off (paid)' : p.type === 'LEAVE' ? 'Leave (unpaid)' : p.start + '–' + p.end + ' at ' + esc(p.store)}</div>`).join('')}

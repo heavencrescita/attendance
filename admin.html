@@ -206,8 +206,11 @@ function calcPay(e, shifts, ctx) {
   const duty = Number(e.duty) || 9, plan = Number(e.plan) || 0;
   const worked = shifts.filter(x => x.hours > 0);
   const clockH = worked.reduce((s, x) => s + x.hours, 0);
-  const halfDays = worked.filter(x => x.hours <= halfH).length;
-  const days = worked.length - 0.5 * halfDays;
+  // Days are counted per DATE, not per shift: a split shift or a repeated tap (IN 15:02 · OUT 15:04 · IN 15:06 …)
+  // used to add an extra ½ day. A date whose shifts total halfDayHrs or less counts as ½ day.
+  const dayH = {}; worked.forEach(x => { dayH[x.date] = (dayH[x.date] || 0) + x.hours; });
+  const workDates = Object.keys(dayH), halfDays = workDates.filter(d => dayH[d] <= halfH).length;
+  const days = workDates.length - 0.5 * halfDays;
   const eligible = e.woEligible !== 'No';
   const woMax = e.woDays === '' || e.woDays == null ? Number(cfg.weekOffsPerMonth || 4) : Number(e.woDays);
   const rate = eligible ? plan / (calDays * duty) : (Number(e.dailyRate) || plan / calDays) / duty;
@@ -235,7 +238,7 @@ function calcPay(e, shifts, ctx) {
   const dedT = ded.reduce((s, x) => s + Number(x.amount), 0), addT = add.reduce((s, x) => s + Number(x.amount), 0);
   const gross = base + otPay + addT - dedT;
   const net = active ? excelRound(gross / 10) * 10 : 0;
-  return { workH: clockH, days, halfDays, calDays, workDays, rate, creditDays, creditSource, creditH, eligible, base, otH, otPay, basis,
+  return { workH: clockH, days, halfDays, workDates: workDates.length, calDays, workDays, rate, creditDays, creditSource, creditH, eligible, base, otH, otPay, basis,
     ded, add, dedT, addT, gross, net, payable: Math.max(0, net), carry: Math.max(0, -net) };
 }
 function inr(n) { return Math.round(n).toLocaleString('en-IN'); }
@@ -486,7 +489,7 @@ async function api(body, quiet) {
   return j;
 }
 function toast(msg, bad) { const t = $('#toast'); t.textContent = msg; t.style.background = bad ? 'var(--bad)' : 'var(--black)'; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 3500); }
-async function act(body, okMsg) { try { const r = await api(body); if (okMsg) toast(okMsg); await load(); return r; } catch (e) { toast(e.message, true); throw e; } }
+async function act(body, okMsg) { Object.keys(LIVE_HIST).forEach(k => delete LIVE_HIST[k]); try { const r = await api(body); if (okMsg) toast(okMsg); await load(); return r; } catch (e) { toast(e.message, true); throw e; } }
 
 /* ---------------- LOGIN ---------------- */
 function renderLogin(msg) {
@@ -731,10 +734,34 @@ function historyTotals() {
   const D = ST.D, H = D.history || { months: [], v9: [] }, out = {};
   const clk = {}; (H.clk || []).forEach(([m, id, h]) => { clk[m + '|' + id] = h; });
   [...new Set(H.v9.map(r => r.month))].forEach(m => {
-    out[m] = monthTotals(H.v9.filter(r => r.month === m).map(r => ({ net: +r.net, base: +r.base, ot: +r.ot, ded: +r.ded, add: +r.add, hrs: clk[m + '|' + r.empId] || 0, days: +r.days, branch: r.branch })));
+    out[m] = monthTotals(H.v9.filter(r => r.month === m).map(r => ({ net: +r.net, base: +r.base, ot: +r.ot, ded: +r.ded, add: +r.add, hrs: clk[m + '|' + r.empId] || +r.hrs || 0, days: +r.days, branch: r.branch })));
   });
   if (!D.hasV9) { const t = monthTotals(monthRows()); if (t.net || t.hrs) out[D.month] = Object.assign(t, { live: true }); }
+  // Months not yet released (no payslip snapshot) used to vanish from the trend charts unless they were the month
+  // on screen — pick December and November disappeared. fillHistory() works them out in the background.
+  Object.keys(LIVE_HIST).forEach(m => { if (!out[m] && LIVE_HIST[m]) out[m] = LIVE_HIST[m]; });
   return out;
+}
+// month -> live totals for unreleased months other than the one on screen (null = being fetched / no data)
+const LIVE_HIST = {};
+// Same pipeline as the month on screen (derive → monthRows → monthTotals), run on another month's data.
+// derive() reads ST.D, so swap it in for this synchronous call only.
+function totalsFor(D2) {
+  const keep = ST.D, keepDay = ST.day; ST.D = D2;
+  try { derive(); return monthTotals(monthRows()); } finally { ST.D = keep; ST.day = keepDay; }
+}
+async function fillHistory() {
+  const D = ST.D, H = D.history || { months: [] }, have = historyTotals();
+  const want = [...new Set(H.months.concat([nowMonth()]))].sort().slice(-12).filter(m => m !== D.month && !have[m] && !(m in LIVE_HIST));
+  for (const m of want) {
+    LIVE_HIST[m] = null;
+    try {
+      const D2 = await api({ action: 'bootstrap', month: m });
+      const t = totalsFor(D2);
+      LIVE_HIST[m] = (t.net || t.hrs) && !(D2.v9Ref || []).length ? Object.assign(t, { live: true }) : null;
+    } catch (e) { delete LIVE_HIST[m]; return; }
+    if (ST.D === D && ST.tab === 'overview' && (ST.ov || 'month') === 'month') monthView();
+  }
 }
 function delta(cur, prev, good) {   // good: 'up' | 'down' | null
   if (prev == null || !isFinite(prev) || prev === 0) return '';
@@ -757,6 +784,7 @@ function overview() {
   </div>
   <div id="ovb"></div>`;
   (mode === 'today' ? todayView : monthView)();
+  if (mode === 'month') fillHistory();
 }
 function pickMonth(m) { ST.month = m; store('bwc_month', m); load(); }
 function actionItems() {
@@ -842,8 +870,8 @@ function monthView() {
   const dBins = [[0, 5], [5, 10], [10, 15], [15, 20], [20, 25], [25, 99]], dL = ['<5', '5–9', '10–14', '15–19', '20–24', '25+'];
   const dayHist = dBins.map(([a, b], i) => ({ label: dL[i], v: paid.filter(x => x.days >= a && x.days < b).length, title: `${dL[i]} days worked: ${paid.filter(x => x.days >= a && x.days < b).length} people` }));
   const topH = paid.slice().sort((a, b) => b.hrs - a.hrs).slice(0, 8), topOT = paid.filter(x => x.ot > 0).sort((a, b) => b.ot - a.ot).slice(0, 8);
-  const trend = hm.map(m => ({ label: MON(m), v: HT[m].net, on: m === D.month, ghost: HT[m].live, title: `${MON(m)}: ${rs(HT[m].net)} pay · ${Math.round(HT[m].hrs).toLocaleString('en-IN')} h${HT[m].live ? ' (live)' : ''}` }));
-  const trendH = hm.map(m => ({ label: MON(m), v: HT[m].hrs, on: m === D.month, ghost: HT[m].live, title: `${MON(m)}: ${Math.round(HT[m].hrs).toLocaleString('en-IN')} hours worked` }));
+  const trend = hm.map(m => ({ label: MON(m), v: HT[m].net, on: m === D.month, ghost: HT[m].live, title: `${MON(m)}: ${rs(HT[m].net)} pay · ${Math.round(HT[m].hrs).toLocaleString('en-IN')} h${HT[m].live ? ' (live — not released yet)' : ''}` }));
+  const trendH = hm.map(m => ({ label: MON(m), v: HT[m].hrs, on: m === D.month, ghost: HT[m].live, title: `${MON(m)}: ${Math.round(HT[m].hrs).toLocaleString('en-IN')} hours worked${HT[m].live ? ' (live — not released yet)' : ''}` }));
   $('#ovb').innerHTML = `
   <div class="row" style="margin-bottom:10px"><h2 style="margin:0;font-size:18px">${esc(D.monthLabel)}</h2>${src}${P ? `<span class="muted" style="font-size:12px">compared with ${MON(prevM)}</span>` : ''}</div>
   <div class="grid kpis5">
@@ -866,7 +894,7 @@ function monthView() {
       <p class="muted" style="font-size:12px;margin:8px 0 0">Outlet average ${rs(avgHr)} per hour worked, with NET payable here attributed by where hours were actually clocked — the same basis the Payroll page's per-branch filter uses, so the two always match. Amber = noticeably costlier per hour than the average; red OT share = 10%+ of the branch's pay is overtime.${splitPeople.length ? ` <a href="#" onclick="showBranchSplits();return false">${splitPeople.length} covered a shortage elsewhere — pay split by hours worked →</a>` : ''}</p></div>
     <div class="grid" style="align-content:start">
       <div class="card"><h2>Pay by month</h2>${trend.length > 1 ? colChart(trend, lakh) : `<p class="muted">Only one month of data so far.</p>${colChart(trend, lakh)}`}</div>
-      <div class="card"><h2>Hours worked by month</h2>${colChart(trendH, v => Math.round(v).toLocaleString('en-IN'))}</div>
+      <div class="card"><h2>Hours worked by month</h2>${colChart(trendH, v => Math.round(v).toLocaleString('en-IN'))}${hm.some(m => HT[m].live) ? '<p class="muted" style="font-size:12px;margin:6px 0 0">Faded bars: live figures from punches — not released yet.</p>' : ''}</div>
     </div>
   </div>
   <div class="card" style="margin-top:14px"><div class="row"><h2 style="margin:0">Staffing calendar · people on shift each day</h2><div class="sp"></div>
@@ -1241,9 +1269,37 @@ async function releasePay() {
   const D = ST.D;
   const rows = D.hasV9 ? [] : D.pay.filter(x => x.e.status === 'Active' || x.r.days > 0).map(({ e, r }) => ({ empId: e.id, name: e.name, branch: e.branch, payType: e.payType, plan: e.plan, duty: e.duty, status: e.status,
     woEligible: e.woEligible, woDays: e.woDays, dailyRate: e.dailyRate, net: r.payable, base: Math.round(r.base * 100) / 100, ot: Math.round(r.otPay * 100) / 100, ded: r.dedT, add: r.addT, days: r.days, hrs: Math.round(r.workH * 100) / 100 }));
-  if (!D.hasV9 && (D.flagged.length || D.issues.some(i => i.kind === 'Missing OUT')) && !confirm('There are flagged punches or missing OUTs that are not in these figures. Release anyway?')) return;
+  const op = D.hasV9 ? null : openProblems();
+  if (op && op.total) { ST._releaseRows = rows; return showOpenProblems(op); }
   if (!confirm(`Release ${D.monthLabel} payslips to all staff? They will see these figures in My BWC.`)) return;
-  await act({ action: 'releaseMonth', month: D.month, rows }, 'Released to staff');
+  await act({ action: 'releaseMonth', month: D.month, rows, ackOpen: true }, 'Released to staff');
+}
+// Everything in this pay period that would leave hours out of the payslips if released now.
+function openProblems() {
+  const D = ST.D, pr = D.periodStart && D.periodEnd ? { startDate: D.periodStart, endDate: D.periodEnd } : periodRange(D.month);
+  const inP = t => { const d = String(t || '').slice(0, 10); return d >= pr.startDate && d <= pr.endDate; };
+  const flagged = D.flagged.filter(p => inP(p.time));
+  const missingOut = D.issues.filter(i => i.kind === 'Missing OUT' && inP(i.punch.time));
+  const noIn = D.issues.filter(i => i.kind === 'OUT without IN' && inP(i.punch.time));
+  const reqs = (D.requests || []).filter(r => r.status === 'PENDING' && !r.test && (r.kind === 'CORRECTION' || r.kind === 'MISSED_PUNCHOUT') && inP((() => { try { return JSON.parse(r.data || '{}').date; } catch (e) { return ''; } })()));
+  return { flagged, missingOut, noIn, reqs, total: flagged.length + missingOut.length + noIn.length + reqs.length };
+}
+function showOpenProblems(op) {
+  const D = ST.D, line = (n, t, tab) => n ? `<li><b>${n}</b> ${t}${tab ? ` · <a href="#" onclick="closeDrawer();go('${tab}');return false">Open →</a>` : ''}</li>` : '';
+  openDrawer(`<div class="row"><h2 style="margin:0">Before you release ${esc(D.monthLabel)}</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
+  <div class="note" style="margin-top:12px">These are <b>not</b> in the payslips yet. Once released, fixing them later does not change what staff were paid — the hours would need to go in next month as ARREARS.</div>
+  <ul style="line-height:1.8;padding-left:18px">
+    ${line(op.flagged.length, 'flagged punch(es) waiting in Review — they earn nothing until approved', 'flags')}
+    ${line(op.missingOut.length, 'shift(s) with a Missing OUT — those shifts pay 0 h', 'flags')}
+    ${line(op.noIn.length, 'OUT punch(es) with no IN — those shifts pay 0 h', 'flags')}
+    ${line(op.reqs.length, 'staff correction / missed punch-out request(s) not decided', 'reqs')}
+  </ul>
+  <label class="row" style="gap:8px;margin-top:6px"><input type="checkbox" id="relAck" onchange="$('#relGo').disabled=!this.checked"> I know these are left out — release anyway</label>
+  <div class="row" style="margin-top:12px"><button class="btn g" id="relGo" disabled onclick="releaseAnyway()">Release payslips</button></div>`);
+}
+async function releaseAnyway() {
+  const D = ST.D; $('#relGo').disabled = true; closeDrawer();
+  await act({ action: 'releaseMonth', month: D.month, rows: ST._releaseRows || [], ackOpen: true }, 'Released to staff');
 }
 async function withdrawRelease() { if (confirm(`Hide ${ST.D.monthLabel} payslips from staff again?`)) await act({ action: 'releaseMonth', month: ST.D.month, release: false }, 'Withdrawn'); }
 function branchFrac_(x, b) {
@@ -1294,7 +1350,7 @@ function showCalc(id) {
   openDrawer(`<div class="row"><div><h2 style="margin:0">${esc(e.name)}</h2><div class="muted">${e.id} · ${esc(branchName(e.branch))} · ${e.payType} · ${e.status}</div></div><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
     ${bs && bs.length > 1 ? `<div class="note" style="margin-top:10px">Worked multiple branches this month — base pay + OT (₹${rs(r.base + r.otPay)}) is split by hours: ${bs.map(a => `<b>${esc(branchName(a.branch))}</b> ${(a.frac * 100).toFixed(0)}% (₹${rs((r.base + r.otPay) * a.frac)})`).join(' · ')}</div>` : (bs && bs[0].branch !== e.branch ? `<div class="note" style="margin-top:10px">Roster lists <b>${esc(branchName(e.branch))}</b> but every clocked hour this month was at <b>${esc(branchName(bs[0].branch))}</b> — that's where this pay is attributed in Branch Summary.</div>` : '')}
     <div class="steps">
-      <div class="step"><div>Shifts worked<div class="f">${sh.length} shifts, ${r.halfDays} of ${D.config.halfDayHrs} h or less counted as ½ day${sh.some(s => s.imported) ? ' · from V9 attendance' : ''}</div></div><b>${r.days} days</b></div>
+      <div class="step"><div>Shifts worked<div class="f">${sh.length} shifts on ${r.workDates} dates, ${r.halfDays} date(s) of ${D.config.halfDayHrs} h or less counted as ½ day${sh.some(s => s.imported) ? ' · from V9 attendance' : ''}</div></div><b>${r.days} days</b></div>
       <div class="step"><div>Hours on shift</div><b>${r.workH.toFixed(2)} h</b></div>
       <div class="step"><div>Rate per hour<div class="f">${r.eligible ? rs(e.plan) + ' ÷ (' + r.calDays + ' days × ' + e.duty + ' h)' : 'daily rate ' + rs(e.dailyRate) + ' ÷ ' + e.duty + ' h (no paid week-off)'}</div></div><b>₹${r.rate.toFixed(2)}</b></div>
       ${e.payType === 'HOURLY' ? `<div class="step"><div>Paid week-off credit<div class="f">${r.creditDays} day(s) × ${e.duty} h · ${r.eligible ? r.creditSource : 'not eligible'}</div></div><b>${r.creditH} h</b></div>` : ''}
