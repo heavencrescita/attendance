@@ -20,8 +20,8 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **38**, deployed 2026-12-04 (refuses duplicate manual punches — see below).
-   v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
+5. Current production version: **39**, deployed 2026-12-05 (forgot-IN punch, release check, handover in My BWC — see below).
+   v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
 6. Pushing `main` publishes the pages on GitHub Pages at once. When a change spans both, deploy the
@@ -65,6 +65,19 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   app missed"), splitting one shift into Missing OUT + OUT without IN. Correction approvals pass
   `skipIfDuplicate`. Existing duplicates: `previewDuplicateCleanup()` → "Duplicate Punch Clean-up" tab →
   `applyDuplicateCleanup()` (keeps the app's own punch, skips anything that would lose hours).
+
+## Since v39 (deployed 2026-12-05)
+- Punch page "Leaving now, but forgot to punch IN?": `punch_` with `forgotIn` + `startT` records a real OUT (no open
+  shift) and files a CORRECTION request (start → now); approving it supersedes that app OUT and adds manual IN + OUT.
+  Refused if the start is > `CORRECTION_MAX_H` ago or not after the last punch.
+- `releaseMonth_` refuses an app release while the month has FLAGGED punches or pending CORRECTION / MISSED_PUNCHOUT
+  requests unless `ackOpen`; admin shows the list (incl. Missing OUT / OUT without IN) and needs a tick.
+- `calcPay` (admin + me) counts days per DATE: a date's shifts summed, ≤ halfDayHrs = ½ day. Split shifts / retry taps
+  no longer add days.
+- `portal_` sends `handoverIns` (other staff's 15:00–16:59 paired-shift INs at the same stores/dates, no names) so My BWC
+  applies the same 3 pm handover cap as admin payroll and explains it on the day.
+- Admin trend charts fetch unreleased months in the background (`fillHistory`, faded bars); app-released months use
+  their V9Ref snapshot hours.
 
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
