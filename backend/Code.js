@@ -72,7 +72,10 @@ const SHEETS = {
   FaceCheckFailures: ['ts', 'empId', 'name', 'store', 'kind', 'message', 'maxFaces', 'durationMs', 'steps', 'cameraLabel', 'ua'],
   // Every punch try and how it ended (SAVED / DUPLICATE / NOT_SAVED, or NO_ANSWER when the phone never heard back and
   // reported it at the next login). `at` is the epoch of the try itself. This is what answers "I punched but it isn't there".
-  PunchAttempts: ['ts', 'at', 'attemptId', 'empId', 'outcome', 'type', 'punchId', 'status', 'error', 'ua']
+  PunchAttempts: ['ts', 'at', 'attemptId', 'empId', 'outcome', 'type', 'punchId', 'status', 'error', 'ua'],
+  // Pay terms by effective date. A row holds the terms from `effective` (YYYY-MM-DD) until the next row's date; the first
+  // row (effective blank) is what the person was on before the first recorded revision. No rows = Employees terms apply always.
+  PayHistory: ['empId', 'effective', 'payType', 'plan', 'duty', 'woEligible', 'woDays', 'dailyRate', 'note', 'at', 'by']
 };
 const DEFAULT_CONFIG = { goodAccuracyM: 50, defaultRadiusM: 50, halfDayHrs: 4, weekOffsPerMonth: 4, otMultiplier: 1, maxCaptureAccM: 30 };
 
@@ -97,7 +100,7 @@ function doPost(e) {
 const ACTIONS = {
   staffStatus: staffStatus_, punch: punch_, tracePunches: tracePunches_,
   login: login_, logout: logout_, bootstrap: bootstrap_,
-  saveEmployee: saveEmployee_, resetPin: resetPin_, bulkPins: bulkPins_,
+  saveEmployee: saveEmployee_, delPayRevision: delPayRevision_, importMissing: importMissing_, resetPin: resetPin_, bulkPins: bulkPins_,
   saveStore: saveStore_, reviewPunch: reviewPunch_, addManualPunch: addManualPunch_, editPunch: editPunch_,
   addReg: addReg_, delReg: delReg_, setWeekOff: setWeekOff_, getSelfie: getSelfie_,
   saveUser: saveUser_, changePassword: changePassword_, enrollFace: enrollFace_,
@@ -396,10 +399,11 @@ function dayCheck_(wd, ps, now) {
   return r;
 }
 // Punches the system itself set aside (a correction replaced them, or a duplicate clean-up) — not HR turning them down.
-function systemNote_(n) { return /Superseded by|Duplicate of a punch|Retry flip/.test(String(n || '')); }
+function systemNote_(n) { return /Superseded by|Replaced by|Duplicate of a punch|Retry flip/.test(String(n || '')); }
 function whyRejected_(r) {
   const n = String(r.reviewNote || '');
   if (/Superseded by/.test(n)) return 'Replaced by your approved correction';
+  if (/Replaced by/.test(n)) return 'Replaced by HR\'s attendance entry for this shift';
   if (/Duplicate of a punch|Retry flip/.test(n)) return 'Removed — it was a duplicate tap';
   return 'Not accepted by HR' + (n ? ': ' + n.slice(0, 160) : r.reason ? ' (' + String(r.reason).slice(0, 120) + ')' : '');
 }
@@ -712,6 +716,7 @@ function bootstrap_(p) {
     additions: rows_('Additions').filter(r => r.month === month && real(r)),
     weekOff: rows_('WeekOff').filter(r => r.month === month && real(r)),
     importedShifts: rows_('ImportedShifts').filter(r => r.month === month && real(r)),
+    payHistory: rows_('PayHistory').filter(real),
     v9Ref: v9All.filter(r => r.month === month),
     requests: rows_('Requests').filter(r => r.status === 'PENDING' || String(r.decidedAt) >= iso_(new Date(Date.now() - 45 * 864e5))).map(r => Object.assign(r, { test: isTest_(r.empId) })),
     history: { months, clk: clockByMonth_(), v9: v9All.map(r => ({ empId: r.empId, month: r.month, net: r.net, base: r.base, ot: r.ot, ded: r.ded, add: r.add, days: r.days, hrs: r.hrs, branch: r.branch, status: r.status })) },
@@ -744,6 +749,13 @@ function saveEmployee_(p) {
   if (e.doj !== undefined) { const doj = String(e.doj || '').trim(); if (doj && !/^\d{4}-\d{2}-\d{2}$/.test(doj)) throw new Error('Date of joining must be YYYY-MM-DD'); fields.doj = doj; }
   if (!fields.name) throw new Error('Name is required');
   const sh = sheet_('Employees'); const all = rows_('Employees'); const i = all.findIndex(r => r.id === id);
+  // A pay change on an existing employee needs the date it takes effect; payroll applies each set of terms from its date.
+  let payRev = null;
+  if (i >= 0 && PAY_FIELDS_.some(k => String(normPay_(all[i])[k]) !== String(normPay_(fields)[k]))) {
+    const eff = String(e.payEffective || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(eff)) throw new Error('Pay changed — enter the date the new pay takes effect');
+    payRev = { eff, note: String(e.payNote || '').slice(0, 200) };
+  }
   const stamp = { updatedAt: iso_(new Date()), updatedBy: who.user };
   if (i < 0) {
     if (!p.isNew) throw new Error('Employee not found');
@@ -754,10 +766,54 @@ function saveEmployee_(p) {
     if (p.isNew) throw new Error(id + ' already exists');
     const before = all[i];
     const changes = Object.keys(fields).filter(k => String(before[k]) !== String(fields[k])).map(k => k + ': ' + before[k] + ' → ' + fields[k]);
+    if (payRev) {
+      const hist = rows_('PayHistory').filter(r => r.empId === id);
+      const add = [];
+      if (!hist.length) add.push(Object.assign({ empId: id, effective: '', note: 'Pay before the first recorded revision', at: stamp.updatedAt, by: who.user }, payTerms_(before)));
+      const same = hist.filter(r => String(r.effective) === payRev.eff);
+      if (same.length) dropRows_('PayHistory', r => !(r.empId === id && String(r.effective) === payRev.eff));   // re-entering a date replaces it
+      add.push(Object.assign({ empId: id, effective: payRev.eff, note: payRev.note, at: stamp.updatedAt, by: who.user }, payTerms_(fields)));
+      appendMany_('PayHistory', add);
+      Object.assign(fields, payTerms_(latestPay_(id) || fields));   // the Employees row shows the latest revision
+      changes.push('effective ' + payRev.eff + (payRev.note ? ' (' + payRev.note + ')' : ''));
+    }
     updateObj_('Employees', i, Object.assign({}, fields, stamp));
     audit_(who.user, 'editEmployee', id + ' ' + changes.join('; '));
   }
   return { ok: true };
+}
+
+const PAY_FIELDS_ = ['payType', 'plan', 'duty', 'woEligible', 'woDays', 'dailyRate'];
+function payTerms_(r) { const o = {}; PAY_FIELDS_.forEach(k => { o[k] = r[k]; }); return o; }
+// Same defaults saveEmployee_ applies, so a blank cell and its default don't count as a pay change.
+function normPay_(r) {
+  return { payType: r.payType === 'FIXED' ? 'FIXED' : 'HOURLY', plan: Number(r.plan) || 0, duty: Number(r.duty) || 9, woEligible: r.woEligible === 'No' ? 'No' : 'Yes',
+    woDays: r.woDays === '' || r.woDays == null ? 4 : Number(r.woDays), dailyRate: Math.round((Number(r.dailyRate) || 0) * 100) / 100 };
+}
+function latestPay_(empId) {
+  const h = rows_('PayHistory').filter(r => r.empId === empId).sort((a, b) => String(a.effective).localeCompare(String(b.effective)));
+  return h.length ? h[h.length - 1] : null;
+}
+// Remove a wrongly entered pay revision (by empId + effective date). The Employees row falls back to the latest one left;
+// when only the "before" row is left, the history is cleared and the Employees terms apply again everywhere.
+function delPayRevision_(p) {
+  const who = auth_(p, true);
+  const id = normId_(p.empId), eff = String(p.effective || '');
+  if (!eff) throw new Error('Pick a dated revision — the starting pay can only change by adding a revision');
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const all = rows_('Employees'), i = all.findIndex(r => r.id === id);
+    if (i < 0) throw new Error('Employee not found');
+    const gone = rows_('PayHistory').filter(r => r.empId === id && String(r.effective) === eff);
+    if (!gone.length) throw new Error('No revision on ' + eff);
+    dropRows_('PayHistory', r => !(r.empId === id && String(r.effective) === eff));
+    let left = rows_('PayHistory').filter(r => r.empId === id);
+    if (left.length === 1 && !left[0].effective) { dropRows_('PayHistory', r => r.empId !== id); }
+    const last = left.sort((a, b) => String(a.effective).localeCompare(String(b.effective))).pop();
+    if (last) updateObj_('Employees', i, Object.assign(payTerms_(last), { updatedAt: iso_(new Date()), updatedBy: who.user }));
+    audit_(who.user, 'delPayRevision', id + ' effective ' + eff + ' → now ' + (last ? JSON.stringify(payTerms_(last)) : 'unchanged'));
+    return { ok: true };
+  } finally { lock.releaseLock(); }
 }
 
 // Manager/admin enrolls the one reference face for a WAFF ID. The descriptor is a 128-float face-api.js
@@ -924,6 +980,70 @@ function nearbySameType_(empId, type, ep) {
     if (!best || Math.abs(e - ep) < Math.abs(Number(best.epoch) - ep)) best = r;
   });
   return best;
+}
+
+/* ---- Missing-attendance sheet: shifts HR confirms were worked but the app never recorded ----
+   Each row becomes a MANUAL IN + OUT. The sheet wins: every other non-rejected punch of that person from 30 min before
+   the IN to 30 min after the OUT is set to REJECTED with "Replaced by <label>" (reversible: approve it in Review).
+   Punch ids come from person + type + time, so importing the same sheet again adds nothing twice.
+   p.rows: [{ empId, inT, outT, store, sheetName }] (ISO, +05:30); p.label; p.dryRun → only report what would happen. */
+const SHEET_WINDOW_MIN = 30;
+function importMissing_(p) {
+  const who = auth_(p, true);
+  const label = String(p.label || 'missing-attendance sheet').slice(0, 80);
+  const rows = Array.isArray(p.rows) ? p.rows : [];
+  if (!rows.length) throw new Error('No rows to import');
+  if (rows.length > 1500) throw new Error('Too many rows — split the sheet');
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const emps = {}; rows_('Employees').forEach(e => { emps[e.id] = e; });
+    const stores = {}; rows_('Stores').forEach(s => { stores[s.code] = s; });
+    const rel = released_(), all = rows_('Punches'), known = {}, byEmp = {};
+    all.forEach((r, i) => { known[r.punchId] = r; (byEmp[r.empId] = byEmp[r.empId] || []).push(i); });
+    const pid = (empId, type, ep) => 'S' + hash_(empId + '|' + type + '|' + ep, 'sheet').slice(1, 13).toUpperCase();
+    const M = SHEET_WINDOW_MIN * 60000, batch = {};
+    const plan = rows.map((x, k) => {
+      const empId = normId_(x.empId), e = emps[empId], inEp = new Date(x.inT).getTime(), outEp = new Date(x.outT).getTime();
+      const r = { k, empId, inT: x.inT, outT: x.outT };
+      if (!e || isTest_(empId)) return Object.assign(r, { error: 'No employee ' + empId });
+      if (isNaN(inEp) || isNaN(outEp)) return Object.assign(r, { error: 'Bad date or time' });
+      if (outEp <= inEp) return Object.assign(r, { error: 'OUT is not after IN' });
+      if (outEp - inEp > CORRECTION_MAX_H * 3600000) return Object.assign(r, { error: 'Longer than ' + CORRECTION_MAX_H + ' h' });
+      const month = periodOf_(Utilities.formatDate(new Date(inEp), TZ, 'yyyy-MM-dd'));
+      if (rel[month] && !p.force) return Object.assign(r, { error: month + ' payslips are already released' });
+      Object.assign(r, { name: e.name, inEp, outEp, store: stores[x.store] ? x.store : e.branch, ids: [pid(empId, 'IN', inEp), pid(empId, 'OUT', outEp)] });
+      r.ids.forEach(id => { batch[id] = 1; });
+      return r;
+    });
+    const hit = {};
+    plan.forEach(r => {
+      if (r.error) return;
+      r.already = r.ids.every(id => known[id]);
+      r.replace = r.already ? [] : (byEmp[r.empId] || []).filter(i => {
+        const q = all[i], ep = Number(q.epoch);
+        return q.status !== 'REJECTED' && !batch[q.punchId] && !hit[i] && ep >= r.inEp - M && ep <= r.outEp + M;
+      });
+      r.replace.forEach(i => { hit[i] = 1; });
+    });
+    const ok = plan.filter(r => !r.error && !r.already);
+    const view = r => ({ k: r.k, empId: r.empId, name: r.name, error: r.error, already: r.already,
+      replace: (r.replace || []).map(i => ({ punchId: all[i].punchId, type: all[i].type, time: all[i].time, status: all[i].status })) });
+    if (p.dryRun) return { ok: true, dryRun: true, rows: plan.map(view) };
+    const when = iso_(new Date());
+    ok.forEach(r => r.replace.forEach(i => updateObj_('Punches', i, { status: 'REJECTED', reviewedBy: who.user, reviewedAt: when,
+      reviewNote: (all[i].reviewNote ? all[i].reviewNote + '; ' : '') + 'Replaced by ' + label + ' (was ' + all[i].status + ' ' + all[i].type + ')' })));
+    const neu = [];
+    ok.forEach(r => [['IN', r.inEp, r.ids[0]], ['OUT', r.outEp, r.ids[1]]].forEach(([type, ep, id]) => {
+      if (known[id]) return;
+      neu.push({ punchId: id, empId: r.empId, name: r.name, type, time: iso_(new Date(ep)), epoch: ep, lat: '', lng: '', accuracyM: '', store: r.store, distanceM: '',
+        status: 'MANUAL', reason: 'Added by ' + who.user + ' from ' + label, selfieId: '', pairedIn: '', device: '', reviewedBy: who.user, reviewedAt: when, reviewNote: label });
+    }));
+    appendMany_('Punches', neu);
+    const replaced = ok.reduce((s, r) => s + r.replace.length, 0);
+    audit_(who.user, 'importMissing', label + ': ' + ok.length + ' shifts, ' + neu.length + ' punches added, ' + replaced + ' app punches replaced (' +
+      ok.flatMap(r => r.replace.map(i => all[i].punchId)).join(',').slice(0, 1500) + ')');
+    return { ok: true, shifts: ok.length, added: neu.length, replaced, rows: plan.map(view) };
+  } finally { lock.releaseLock(); }
 }
 
 // Retype or re-time an existing punch in place. Covers the case where a shift's real OUT got
@@ -1341,7 +1461,7 @@ function writeAll_(name, objs) {
   sh.getRange(2, 1, objs.length, h.length).setNumberFormat('@').setValues(objs.map(o => h.map(k => o[k] === undefined || o[k] === null ? '' : o[k])));
 }
 const TIME_FIELDS_ = ['start', 'end', 'inT', 'outT'];   // HH:mm fields Sheets sometimes auto-converts to a Date (date portion is the bogus 1899-12-30 time epoch — discard it, keep only the time)
-const DATE_FIELDS_ = ['date', 'doj'];   // plain yyyy-MM-dd fields Sheets sometimes auto-converts to a Date — keep only the date, no time/offset (fixes shift-planner dates showing as blank/'—')
+const DATE_FIELDS_ = ['effective', 'date', 'doj'];   // plain yyyy-MM-dd fields Sheets sometimes auto-converts to a Date — keep only the date, no time/offset (fixes shift-planner dates showing as blank/'—')
 function rows_(name) {
   const sh = sheet_(name); const n = sh.getLastRow();
   if (n < 2) return [];
@@ -1407,7 +1527,8 @@ function portal_(p) {
   const prof = { id: emp.id, name: emp.name, branch: emp.branch, branchName: stores[emp.branch] || (emp.branch === 'MGR' ? 'Managers (roaming)' : emp.branch),
     payType: emp.payType, plan: emp.plan, duty: emp.duty, status: emp.status, woEligible: emp.woEligible, woDays: emp.woDays, dailyRate: emp.dailyRate, roaming: emp.roaming,
     phone: emp.phone, altPhone: emp.altPhone, email: emp.email, address: emp.address, emergencyName: emp.emergencyName, emergencyPhone: emp.emergencyPhone,
-    bankAcct: mask_(emp.bankAcct), ifsc: emp.ifsc, acctName: emp.acctName, pinSetAt: emp.pinSetAt, hasFace: !!emp.faceDescriptor };
+    bankAcct: mask_(emp.bankAcct), ifsc: emp.ifsc, acctName: emp.acctName, pinSetAt: emp.pinSetAt, hasFace: !!emp.faceDescriptor,
+    payHistory: rows_('PayHistory').filter(r => r.empId === emp.id).map(r => Object.assign({ effective: r.effective }, payTerms_(r))) };
   const hist = v9All.filter(r => rel[r.month]).map(r => ({ month: r.month, net: r.net, base: r.base, ot: r.ot, ded: r.ded, add: r.add, days: r.days, hrs: r.hrs, releasedAt: rel[r.month].releasedAt }));
   return { ok: true, month, months, paid, released: open, releasedAt: open ? rel[month].releasedAt : '', periodStart: pb.startDate, periodEnd: pb.endDate, calDays: payrollCalDays_(month), config: config_(), stores, profile: prof, history: hist,
     punches: allP.filter(r => Number(r.epoch) >= start && Number(r.epoch) < end).map(r => ({ punchId: r.punchId, empId: r.empId, type: r.type, time: r.time, epoch: r.epoch, store: r.store, status: r.status, reason: r.reason,

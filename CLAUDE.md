@@ -96,6 +96,17 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   `missedPunch_` uses the same rule. Shift store = the first IN's store (roaming split by store is approximate).
 - My BWC shows REJECTED punches on the day with `why` (`whyRejected_` — HR's own review note is shown to the employee).
 
+## Since v41 (not yet deployed)
+- Pay revisions: `PayHistory` sheet (empId, effective, terms, note). `saveEmployee_` refuses a pay-term change (`PAY_FIELDS_`,
+  compared via `normPay_`) without `payEffective`; the first revision also writes a blank-dated "before" row. The Employees row
+  holds the latest revision. `delPayRevision` removes one. Engine (admin + me): `calcPay` pays a month on the terms in effect on
+  its first day; a revision dated inside the month splits it (`segments`) — days/hours by date, week-off credit by calendar
+  days, OT from the latest hours. Months paid on a V9/app snapshot ignore PayHistory. `calcPay1_` is the old single-terms calc.
+- Missing-attendance sheet: admin Payroll → "Import missing attendance" (Excel: name, EMP CODE, DATE, BRANCH, IN, OUT). Preview
+  (`importMissing` with `dryRun`) then import: each row = MANUAL IN + OUT with deterministic ids (`S…`, re-import adds nothing),
+  and the sheet wins — other non-rejected punches from 30 min before IN to 30 min after OUT become REJECTED "Replaced by <label>".
+  Rows whose sheet name doesn't match the WAFF ID's name are unticked; non-store branches (godown, manager) book to home branch.
+
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
   use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side

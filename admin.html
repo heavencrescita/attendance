@@ -173,6 +173,7 @@ tbody tr:hover{background:rgba(255,255,255,.45)}
 #toast{border-radius:14px;box-shadow:0 14px 30px -10px rgba(0,0,0,.5)}
 }
 @media screen and (prefers-reduced-transparency:reduce){.card,.top,nav,.panel{-webkit-backdrop-filter:none;backdrop-filter:none;background:#F6F0E6}}
+.panel.wide{width:min(1180px,100%)}
 .btn.trace{padding:2px 8px;font-size:11.5px;margin-left:4px;vertical-align:1px}
 .trace-t td:last-child{white-space:normal;word-break:break-word;min-width:220px}
 </style>
@@ -346,8 +347,67 @@ function weekOffDaysFromPlanner(plannerShifts, empId, pr) {
   return days.size;
 }
 
-// e: employee row; shifts: that employee's shifts dated inside the month; ctx: {month, cfg, ded, add, weekOff, plannerShifts}
+// Pay revisions (PayHistory). revs: one employee's rows sorted by effective date; a blank date = "before the first revision".
+// termsOn_ gives the terms in effect on a date (dates before the first dated row use the earliest row).
+const PAY_KEYS_ = ['payType', 'plan', 'duty', 'woEligible', 'woDays', 'dailyRate'];
+function payRevs_(hist, empId) {
+  return (hist || []).filter(r => r.empId === undefined || r.empId === empId).slice().sort((a, b) => String(a.effective || '').localeCompare(String(b.effective || '')));
+}
+function termsOn_(e, revs, ymd) {
+  if (!revs || !revs.length) return e;
+  let t = revs[0]; revs.forEach(r => { if (!r.effective || String(r.effective) <= ymd) t = r; });
+  const o = Object.assign({}, e); PAY_KEYS_.forEach(k => { if (t[k] !== undefined && t[k] !== '') o[k] = t[k]; }); return o;
+}
+// ctx.payRevs: this employee's revisions (omit for a month paid on its own snapshot). The month is paid on the terms in
+// effect on its first day; a revision dated inside the month splits it: days and hours before the date at the old terms,
+// from the date at the new ones. Week-off credit and OT are worked out for the whole month (as before), credit shared by
+// calendar days, OT taken from the latest hours.
 function calcPay(e, shifts, ctx) {
+  const revs = ctx.payRevs || [], pr = periodRange(ctx.month);
+  if (!revs.length) return calcPay1_(e, shifts, ctx);
+  const cuts = [...new Set(revs.map(r => String(r.effective || '')).filter(d => d > pr.startDate && d <= pr.endDate))].sort();
+  if (!cuts.length) return calcPay1_(termsOn_(e, revs, pr.startDate), shifts, ctx);
+  const eEnd = termsOn_(e, revs, pr.endDate), whole = calcPay1_(eEnd, shifts, ctx);
+  const cfg = ctx.cfg, calDays = whole.calDays, workDays = whole.workDays, halfH = Number(cfg.halfDayHrs || 4), otMult = Number(cfg.otMultiplier || 1);
+  const bounds = [pr.startDate].concat(cuts), dayMs = 86400000;
+  const nextDay = d => new Date(new Date(d + 'T00:00:00Z').getTime() + dayMs).toISOString().slice(0, 10);
+  const prevDay = d => new Date(new Date(d + 'T00:00:00Z').getTime() - dayMs).toISOString().slice(0, 10);
+  const segs = bounds.map((from, i) => {
+    const to = i + 1 < bounds.length ? prevDay(bounds[i + 1]) : pr.endDate;
+    const t = termsOn_(e, revs, from), ws = shifts.filter(x => x.hours > 0 && x.date >= from && x.date <= to);
+    const dayH = {}; ws.forEach(x => { dayH[x.date] = (dayH[x.date] || 0) + x.hours; });
+    const dates = Object.keys(dayH), days = dates.length - 0.5 * dates.filter(d => dayH[d] <= halfH).length;
+    const nDays = Math.round((new Date(to + 'T00:00:00Z') - new Date(from + 'T00:00:00Z')) / dayMs) + 1;
+    const duty = Number(t.duty) || 9, plan = Number(t.plan) || 0, elig = t.woEligible !== 'No';
+    const rate = elig ? plan / (calDays * duty) : (Number(t.dailyRate) || plan / calDays) / duty;
+    return { from, to, t, payType: t.payType, plan, duty, rate, elig, clockH: ws.reduce((s, x) => s + x.hours, 0), days, frac: nDays / pr.days, otH: 0 };
+  });
+  // OT: whole-month OT hours, taken from the latest hourly hours backwards
+  let ot = whole.otH;
+  for (let i = segs.length - 1; i >= 0 && ot > 0; i--) if (segs[i].payType !== 'FIXED') { segs[i].otH = Math.min(ot, segs[i].clockH); ot -= segs[i].otH; }
+  const active = e.status === 'Active';
+  let base = 0, otPay = 0, capLeft = workDays;
+  segs.forEach(s => {
+    if (s.payType === 'FIXED') {
+      const d = Math.min(s.days, Math.max(0, capLeft)); capLeft -= d;
+      s.base = active ? s.plan / workDays * d : 0; s.otPay = 0; s.creditH = 0;
+      s.basis = `₹${inr(s.plan)} ÷ ${workDays} × ${d}`;
+    } else {
+      s.creditH = s.elig ? whole.creditDays * s.frac * s.duty : 0;
+      s.base = active ? s.rate * (s.clockH + s.creditH - s.otH) : 0; s.otPay = active ? s.otH * s.rate * otMult : 0;
+      s.basis = `(${s.clockH.toFixed(2)} h + ${s.creditH.toFixed(2)} h week-off − ${s.otH.toFixed(2)} h OT) × ₹${s.rate.toFixed(2)}/h`;
+    }
+    base += s.base; otPay += s.otPay;
+  });
+  const fmt = d => Number(d.slice(8, 10)) + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(d.slice(5, 7)) - 1];
+  const gross = base + otPay + whole.addT - whole.dedT, net = active ? excelRound(gross / 10) * 10 : 0;
+  return Object.assign({}, whole, { base, otPay, gross, net, payable: Math.max(0, net), carry: Math.max(0, -net),
+    creditH: segs.reduce((s, x) => s + x.creditH, 0),
+    basis: segs.map(s => `${fmt(s.from)}–${fmt(s.to)}: ${s.basis}`).join(' + '),
+    segments: segs.map(s => ({ from: s.from, to: s.to, payType: s.payType, plan: s.plan, rate: s.rate, clockH: s.clockH, days: s.days, otH: s.otH, creditH: s.creditH, base: s.base, otPay: s.otPay })) });
+}
+// e: employee row; shifts: that employee's shifts dated inside the month; ctx: {month, cfg, ded, add, weekOff, plannerShifts}
+function calcPay1_(e, shifts, ctx) {
   // calDays: pass ctx.calDays explicitly once the caller knows whether this month was paid on the old
   // calendar-month convention or the new 15th–14th cycle (Code.gs computes this from V9Ref history).
   // Falls back to plain calendar days of the named month when not given — e.g. in tests against months
@@ -404,7 +464,7 @@ function branchSplit(shifts) {
   if (!tot) return null;
   return Object.keys(by).map(b => ({ branch: b, hrs: by[b], frac: by[b] / tot })).sort((a, b) => b.frac - a.frac);
 }
-if (typeof module !== 'undefined') module.exports = { buildShifts, workDay_, importedShifts, calcPay, daysInMonth, branchSplit, graceAdjustEpoch_, periodRange, periodOf, capOutEpoch_, weekOffDaysFromPlanner };
+if (typeof module !== 'undefined') module.exports = { buildShifts, workDay_, importedShifts, calcPay, calcPay1_, termsOn_, payRevs_, daysInMonth, branchSplit, graceAdjustEpoch_, periodRange, periodOf, capOutEpoch_, weekOffDaysFromPlanner };
 
 // BWC live-capture checks (shared by the staff punch page and the manager store-capture page)
 //  • Live camera only — there is no file picker anywhere, so gallery / downloaded images cannot be used.
@@ -689,7 +749,11 @@ function derive() {
   const asOf = e => { const v = D.v9[e.id]; if (!v || v.plan === '' || v.plan == null) return e;
     return Object.assign({}, e, { name: v.name || e.name, branch: v.branch || e.branch, payType: v.payType || e.payType, plan: Number(v.plan), duty: Number(v.duty) || e.duty,
       status: v.status || e.status, woEligible: v.woEligible || e.woEligible, woDays: v.woDays === '' ? e.woDays : v.woDays, dailyRate: Number(v.dailyRate) || 0 }); };
-  D.pay = D.employees.map(e => ({ e: asOf(e), r: calcPay(asOf(e), D.byEmp[e.id].inMonth, { month: D.month, cfg: D.config, ded: D.deductions, add: D.additions, weekOff: D.weekOff, calDays: D.calDays, plannerShifts: D.shifts }), branchSplit: branchSplit(D.byEmp[e.id].inMonth) }));
+  // Months paid on a V9/app snapshot keep those terms; any other month follows the pay revisions (PayHistory) by date.
+  const pe = D.periodEnd || periodRange(D.month).endDate;
+  D.payRevs = e => D.v9[e.id] && D.v9[e.id].plan !== '' && D.v9[e.id].plan != null ? [] : payRevs_(D.payHistory, e.id);
+  D.pay = D.employees.map(e => { const revs = D.payRevs(e), e1 = revs.length ? termsOn_(asOf(e), revs, pe) : asOf(e);
+    return { e: e1, r: calcPay(asOf(e), D.byEmp[e.id].inMonth, { month: D.month, cfg: D.config, ded: D.deductions, add: D.additions, weekOff: D.weekOff, calDays: D.calDays, plannerShifts: D.shifts, payRevs: revs }), branchSplit: branchSplit(D.byEmp[e.id].inMonth) }; });
   D.hasV9 = (D.v9Ref || []).length > 0;
   D.unmatched = (D.importedShifts || []).filter(r => !r.empId);
   D.pay.forEach(x => { const v = D.v9[x.e.id]; x.v9 = v ? Number(v.net) : null; });
@@ -767,7 +831,7 @@ function render() {
 }
 function go(t) { ST.tab = t; render(); window.scrollTo(0, 0); }
 function closeDrawer() { stopEnrollCam(); $('#drawer').classList.remove('on'); }
-function openDrawer(html) { stopEnrollCam(); $('#panel').innerHTML = html; $('#drawer').classList.add('on'); }
+function openDrawer(html) { stopEnrollCam(); $('#panel').classList.remove('wide'); $('#panel').innerHTML = html; $('#drawer').classList.add('on'); }
 function stopEnrollCam() { if (EF.cam) { Live.stop(EF.cam.stream); EF.cam = null; } }
 const branchSelect = (v, on) => `<select onchange="${on}"><option value="ALL">All branches</option>${branchCodes().map(c => `<option value="${c}" ${c === v ? 'selected' : ''}>${esc(branchName(c))}</option>`).join('')}</select>`;
 function branchCodes() { return [...new Set(ST.D.employees.map(e => e.branch))].sort((a, b) => branchName(a).localeCompare(branchName(b))); }
@@ -1384,6 +1448,8 @@ function editEmp(id) {
       <label>Week-off paid<select id="f_wo"><option ${e.woEligible !== 'No' ? 'selected' : ''}>Yes</option><option ${e.woEligible === 'No' ? 'selected' : ''}>No</option></select></label>
       <label>Paid week-offs / month<input type="number" id="f_wod" value="${e.woDays === '' || e.woDays == null ? 4 : e.woDays}"></label>
       <label>Daily rate (₹, if no paid week-off)<input type="number" id="f_dr" value="${Number(e.dailyRate || 0).toFixed(2)}"></label>
+      ${id ? `<label>Pay change effective from<input type="date" id="f_eff" title="Needed only when pay type, salary, duty hours, week-off or daily rate changes"></label>
+      <label>Reason for pay change<input type="text" id="f_effnote" placeholder="e.g. annual increment"></label>` : ''}
       <label>Date of joining<input type="date" id="f_doj" value="${e.doj || ''}"></label>
       <label>Status<select id="f_status"><option ${e.status === 'Active' ? 'selected' : ''}>Active</option><option ${e.status !== 'Active' ? 'selected' : ''}>Inactive</option></select></label>
     </div>
@@ -1391,12 +1457,41 @@ function editEmp(id) {
       <div class="row" style="margin-top:4px">${e.faceDescriptor ? `<span class="tag t-ok">Enrolled${e.faceEnrolledAt ? ' · ' + fmtD_(String(e.faceEnrolledAt).slice(0, 10)) : ''}${String(e.faceEnrolledBy || '').indexOf('(self') >= 0 ? ' · self, first punch' : ''}</span>` : '<span class="tag t-bad">Not enrolled yet — their first punch will auto-enroll it and show up flagged for your review</span>'}
       <button class="btn" onclick="enrollFaceDialog('${id}')">${e.faceDescriptor ? 'Re-enroll' : 'Enroll'} face photo</button></div>
       <p class="muted" style="margin-top:4px">Every future punch is checked against this photo; a different face is recorded but flagged for your review. If a self-enrolled photo turns out to be the wrong person, re-enroll here to replace it.</p></div>` : ''}
+    ${id ? payHistHtml(id) : ''}
     <div style="margin-top:12px"><b>Plans shifts for</b> <span class="muted">(managers only — needs “Can punch at any store” = Yes)</span>
       <div class="chips" id="f_mgr">${D.stores.filter(s => s.active === 'Yes').map(s => { const on = String(e.mgrStores || '').split(',').includes(s.code); return `<label class="chip"><input type="checkbox" value="${s.code}" ${on ? 'checked' : ''}> ${esc(s.name)}</label>`; }).join('')}</div></div><p class="muted">Every change is written to the Audit sheet (who, when, old → new).</p>
     <button class="btn y" onclick="saveEmp(${id ? 'false' : 'true'})">Save</button>`);
 }
+// Pay revisions for one employee: each set of terms applies from its date until the next one.
+function payHistHtml(id) {
+  const D = ST.D, h = payRevs_(D.payHistory, id);
+  const hint = '<p class="muted" style="margin-top:4px">Changing pay type, salary, duty hours, week-off or daily rate needs the date it takes effect. Payroll pays each month on the terms in effect by date — a change in the middle of a month splits that month. Released months keep their payslips; pay arrears as an Addition.</p>';
+  if (!h.length) return `<div style="margin-top:12px"><b>Pay history</b>${hint}</div>`;
+  return `<div style="margin-top:12px"><b>Pay history</b>${hint}<table><thead><tr><th>From</th><th>Terms</th><th>Note</th><th></th></tr></thead><tbody>
+    ${h.slice().reverse().map(r => `<tr><td style="white-space:nowrap">${r.effective ? fmtD_(r.effective) : '<span class="muted">Before</span>'}</td>
+      <td><b>${rs(r.plan)}</b> ${esc(r.payType === 'FIXED' ? 'fixed' : 'hourly')} · ${esc(r.duty)} h${r.woEligible === 'No' ? ' · no paid W/O' + (Number(r.dailyRate) ? ' · ' + rs(r.dailyRate) + '/day' : '') : ' · ' + esc(r.woDays === '' ? 4 : r.woDays) + ' W/O'}</td>
+      <td class="muted" style="white-space:normal">${esc(r.note || '')}${r.by ? ' · ' + esc(r.by) : ''}</td><td>${r.effective ? `<button class="btn" onclick="delPayRev('${id}','${r.effective}')">Remove</button>` : ''}</td></tr>`).join('')}
+    </tbody></table></div>`;
+}
+async function delPayRev(id, eff) {
+  if (!confirm('Remove the pay revision effective ' + fmtD_(eff) + '? Payroll goes back to the terms before it.')) return;
+  await act({ action: 'delPayRevision', empId: id, effective: eff }, 'Pay revision removed');
+  editEmp(id);
+}
 async function saveEmp(isNew) {
-  await act({ action: 'saveEmployee', isNew, employee: { id: $('#f_id').value, name: $('#f_name').value, branch: $('#f_branch').value, roaming: $('#f_roam').value, doj: $('#f_doj').value,
+  const D = ST.D, id = $('#f_id').value, e0 = D.emp[id];
+  const eff = $('#f_eff') ? $('#f_eff').value : '';
+  if (!isNew && e0) {
+    const n = v => String(v == null ? '' : v), now = { payType: $('#f_type').value, plan: Number($('#f_plan').value) || 0, duty: Number($('#f_duty').value) || 9, woEligible: $('#f_wo').value,
+      woDays: $('#f_wod').value === '' ? 4 : Number($('#f_wod').value), dailyRate: Math.round((Number($('#f_dr').value) || 0) * 100) / 100 };
+    const was = { payType: e0.payType === 'FIXED' ? 'FIXED' : 'HOURLY', plan: Number(e0.plan) || 0, duty: Number(e0.duty) || 9, woEligible: e0.woEligible === 'No' ? 'No' : 'Yes',
+      woDays: e0.woDays === '' || e0.woDays == null ? 4 : Number(e0.woDays), dailyRate: Math.round((Number(e0.dailyRate) || 0) * 100) / 100 };
+    const changed = Object.keys(now).some(k => n(now[k]) !== n(was[k]));
+    if (changed && !eff) { toast('Pay changed — enter the date it takes effect', true); $('#f_eff').focus(); return; }
+    if (changed && (D.releases || []).some(r => r.month && r.month >= periodOf(eff)) &&
+      !confirm('Payslips from ' + fmtD_(eff) + ' onward are already released for at least one month. Released payslips do not change — add any arrears as an Addition. Save the revision?')) return;
+  }
+  await act({ action: 'saveEmployee', isNew, employee: { payEffective: eff, payNote: $('#f_effnote') ? $('#f_effnote').value : '', id: $('#f_id').value, name: $('#f_name').value, branch: $('#f_branch').value, roaming: $('#f_roam').value, doj: $('#f_doj').value,
     payType: $('#f_type').value, plan: $('#f_plan').value, duty: $('#f_duty').value, woEligible: $('#f_wo').value, woDays: $('#f_wod').value, dailyRate: $('#f_dr').value, status: $('#f_status').value,
     mgrStores: [...document.querySelectorAll('#f_mgr input:checked')].map(x => x.value).join(',') } }, 'Saved');
   closeDrawer();
@@ -1525,6 +1620,146 @@ function branchFrac_(x, b) {
   if (x.branchSplit) { const a = x.branchSplit.find(a => a.branch === b); return a ? a.frac : 0; }
   return x.e.branch === b ? 1 : 0;
 }
+/* ---------------- MISSING-ATTENDANCE SHEET ----------------
+   HR's Excel list of shifts the app never recorded (columns: name, EMP CODE, DATE, BRANCH, IN, OUT, TOTAL). Each ticked row becomes a
+   MANUAL IN + OUT; the server replaces any other punch of that person from 30 min before to 30 min after (see importMissing_). */
+const MI = { rows: [], label: '' };
+function missingImport() {
+  openDrawer(`<div class="row"><h2 style="margin:0">Import missing attendance</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
+    <p class="muted">An Excel sheet with one row per shift: <b>name, EMP CODE, DATE, BRANCH, IN, OUT</b> (TOTAL optional). Each ticked row is added as a manual punch IN and OUT.
+      <b>The sheet wins:</b> any other punch of that person from 30 min before the IN to 30 min after the OUT is replaced (kept in Review as rejected, so it can be restored).
+      Importing the same sheet again adds nothing twice.</p>
+    <div class="row" style="gap:10px;flex-wrap:wrap"><input type="file" id="mi_file" accept=".xlsx,.xls,.csv" onchange="miRead(this.files[0])">
+      <label class="muted" style="flex:1;min-width:240px">Label (shown on every punch)<input type="text" id="mi_label" placeholder="e.g. Nov 2026 missing-attendance sheet"></label></div>
+    <div id="mi_out" style="margin-top:12px"></div>`);
+  $('#panel').classList.add('wide');
+}
+const miNorm = s => String(s || '').toLowerCase().replace(/[^a-z]/g, '');
+function miDist(a, b) {   // edit distance, for store names typed by hand ("kovilamabakkam")
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i].concat(Array(b.length).fill(0)));
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+function miStore(txt) {
+  const n = miNorm(txt); if (!n) return '';
+  const st = ST.D.stores.filter(s => s.active !== 'No');
+  const hit = st.find(s => miNorm(s.code) === n || miNorm(s.name) === n) || st.find(s => miNorm(s.name).indexOf(n) >= 0 || n.indexOf(miNorm(s.name)) >= 0)
+    || st.find(s => n.length >= 6 && miDist(miNorm(s.name), n) <= 2);
+  return hit ? hit.code : '';
+}
+// Excel serial (days since 1899-12-30, fraction = time of day) → { ymd, hm }; also takes "dd/mm/yyyy", "yyyy-mm-dd", "9:30", "9:30 PM".
+function miSerial(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return v;
+  const s = String(v).trim();
+  let m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2}))?/.exec(s) || null;
+  if (m) return (Date.UTC(+m[1], +m[2] - 1, +m[3]) / 864e5 + 25569) + ((+m[4] || 0) * 60 + (+m[5] || 0)) / 1440;
+  m = /^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})(?:\s+(\d{1,2}):(\d{2}))?/.exec(s);
+  if (m) { const y = +m[3] < 100 ? 2000 + +m[3] : +m[3]; return (Date.UTC(y, +m[2] - 1, +m[1]) / 864e5 + 25569) + ((+m[4] || 0) * 60 + (+m[5] || 0)) / 1440; }
+  m = /^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$/i.exec(s);
+  if (m) { let h = +m[1] % (m[3] ? 12 : 24); if (m[3] && /pm/i.test(m[3])) h += 12; return (h * 60 + +m[2]) / 1440; }
+  return null;
+}
+function miParts(n) { const t = Math.round(n * 1440), day = Math.floor(t / 1440), min = t - day * 1440;
+  return { ymd: day ? new Date((day - 25569) * 864e5).toISOString().slice(0, 10) : '', hm: String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0'), min }; }
+async function miRead(f) {
+  if (!f) return;
+  const out = $('#mi_out'); out.innerHTML = '<p class="muted">Reading…</p>';
+  try {
+    const wb = XLSX.read(await f.arrayBuffer(), { type: 'array' });
+    const aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: null });
+    const hi = aoa.findIndex(r => (r || []).some(c => /emp\s*code|waff/i.test(String(c || ''))));
+    if (hi < 0) throw new Error('No "EMP CODE" column found');
+    const H = aoa[hi].map(c => String(c || '').trim().toLowerCase()), col = re => H.findIndex(h => re.test(h));
+    const c = { name: col(/name/), id: col(/emp\s*code|waff/), date: col(/^date/), br: col(/branch|store/), in: col(/^in$|in\s*time|punch\s*in/), out: col(/^out$|out\s*time|punch\s*out/), tot: col(/total|hours/) };
+    if ([c.id, c.date, c.in, c.out].some(i => i < 0)) throw new Error('Needs EMP CODE, DATE, IN and OUT columns');
+    const D = ST.D, seen = {}, rows = [];
+    aoa.slice(hi + 1).forEach((r, k) => {
+      if (!r || r.every(x => x == null || x === '')) return;
+      const line = hi + k + 2, idTxt = String(r[c.id] || '').trim(), m = /(\d+)/.exec(idTxt);
+      const row = { line, sheetName: c.name >= 0 ? String(r[c.name] || '').trim() : '', idTxt, branchTxt: c.br >= 0 ? String(r[c.br] || '').trim() : '', total: c.tot >= 0 ? Number(r[c.tot]) : null, on: true, why: [] };
+      rows.push(row);
+      row.empId = m ? 'WAFF-' + (m[1].length < 3 ? m[1].padStart(3, '0') : m[1]) : '';
+      const e = D.emp[row.empId];
+      if (!e) { row.on = false; row.bad = 'No employee ' + (idTxt || '(blank)'); return; }
+      row.name = e.name;
+      const sw = miNorm(row.sheetName.split(/\s+/)[0]), mw = miNorm(String(e.name).split(/\s+/)[0]);
+      if (row.sheetName && sw.length >= 3 && mw.length >= 3 && miNorm(e.name).indexOf(sw) < 0 && miNorm(row.sheetName).indexOf(mw) < 0) { row.on = false; row.why.push(`Sheet says “${row.sheetName}” but ${row.empId} is ${e.name}`); }
+      const d = miSerial(r[c.date]), i = miSerial(r[c.in]), o = miSerial(r[c.out]);
+      if (d == null || i == null || o == null) { row.on = false; row.bad = 'Date or time missing'; return; }
+      const dp = miParts(d), ip = miParts(i), op = miParts(o);
+      const inYmd = i >= 1 ? ip.ymd : dp.ymd; let outYmd = o >= 1 ? op.ymd : dp.ymd;
+      if (!inYmd) { row.on = false; row.bad = 'No date'; return; }
+      if (o < 1 && outYmd === inYmd && op.hm === ip.hm) { row.on = false; row.bad = 'IN and OUT are the same time — no hours'; return; }
+      if (o < 1 && outYmd + op.hm <= inYmd + ip.hm) outYmd = addDayYmd_(outYmd);
+      row.date = inYmd; row.inT = inYmd + 'T' + ip.hm + ':00+05:30'; row.outT = outYmd + 'T' + op.hm + ':00+05:30';
+      row.inHm = ip.hm; row.outHm = op.hm + (outYmd !== inYmd ? ' +1' : '');
+      row.hours = (new Date(row.outT) - new Date(row.inT)) / 36e5;
+      if (!(row.hours > 0)) { row.on = false; row.bad = 'IN and OUT are the same — no hours'; return; }
+      if (row.hours > 20) { row.on = false; row.bad = 'Longer than 20 h'; return; }
+      if (row.total != null && isFinite(row.total) && row.total > 0 && Math.abs(row.total - row.hours) > 0.1) row.why.push(`TOTAL says ${row.total} h`);
+      row.store = miStore(row.branchTxt);
+      if (!row.store) row.why.push(`“${row.branchTxt || 'no branch'}” is not a store — booked to ${branchName(e.branch)}`);
+      const key = row.empId + row.inT + row.outT;
+      if (seen[key]) { row.on = false; row.bad = 'Same as line ' + seen[key]; return; }
+      seen[key] = line;
+    });
+    // two rows of one person that overlap
+    const mine = {}; rows.filter(r => !r.bad).forEach(r => (mine[r.empId] = mine[r.empId] || []).push(r));
+    Object.values(mine).forEach(l => l.sort((a, b) => a.inT.localeCompare(b.inT)).forEach((r, i) => { const p = l[i - 1]; if (p && new Date(r.inT) < new Date(p.outT)) r.why.push('Overlaps line ' + p.line); }));
+    MI.rows = rows;
+    const months = [...new Set(rows.filter(r => r.date).map(r => r.date.slice(0, 7)))];
+    if (!$('#mi_label').value) $('#mi_label').value = (months.length === 1 ? new Date(months[0] + '-15').toLocaleString('en-GB', { month: 'short', year: 'numeric' }) + ' ' : '') + 'missing-attendance sheet';
+    await miPreview();
+  } catch (err) { out.innerHTML = `<div class="note">${esc(err.message)}</div>`; }
+}
+function addDayYmd_(ymd) { return new Date(new Date(ymd + 'T00:00:00Z').getTime() + 864e5).toISOString().slice(0, 10); }
+async function miPreview() {
+  const out = $('#mi_out'), ok = MI.rows.filter(r => !r.bad);
+  out.innerHTML = '<p class="muted">Checking against the punches already saved…</p>';
+  const res = ok.length ? await api({ action: 'importMissing', dryRun: true, label: $('#mi_label').value, rows: ok.map(r => ({ empId: r.empId, inT: r.inT, outT: r.outT, store: r.store, sheetName: r.sheetName })) }) : { rows: [] };
+  res.rows.forEach((x, k) => { const r = ok[x.k]; r.srv = x; if (x.error) { r.bad = x.error; r.on = false; } if (x.already) r.on = false; });
+  miRender();
+}
+function miRender() {
+  const out = $('#mi_out'), R = MI.rows, on = R.filter(r => r.on && !r.bad);
+  const rep = on.reduce((s, r) => s + ((r.srv && r.srv.replace) || []).length, 0);
+  const tm = iso => String(iso).slice(8, 10) + '/' + String(iso).slice(5, 7) + ' ' + String(iso).slice(11, 16);
+  out.innerHTML = `<div class="grid kpis" style="margin-bottom:10px">
+      <div class="card kpi"><div class="l">Rows in sheet</div><div class="v">${R.length}</div></div>
+      <div class="card kpi accent"><div class="l">Ticked to import</div><div class="v">${on.length}</div><div class="s">${on.reduce((s, r) => s + r.hours, 0).toFixed(1)} h</div></div>
+      <div class="card kpi"><div class="l">App punches replaced</div><div class="v">${rep}</div></div>
+      <div class="card kpi"><div class="l">Skipped</div><div class="v">${R.length - on.length}</div><div class="s">${R.filter(r => r.srv && r.srv.already).length} already imported</div></div></div>
+    <div class="row" style="margin-bottom:8px"><label><input type="checkbox" id="mi_issues" ${MI.onlyIssues ? 'checked' : ''} onchange="MI.onlyIssues=this.checked;miRender()"> Show only rows that need a look</label><div class="sp"></div>
+      <button class="btn y" ${on.length ? '' : 'disabled'} onclick="miImport()">Import ${on.length} shift(s)</button></div>
+    <div class="scroll"><table><thead><tr><th></th><th>Line</th><th>WAFF</th><th>Name</th><th>Date</th><th>IN</th><th>OUT</th><th class="num">Hours</th><th>Store</th><th>What happens</th></tr></thead><tbody>
+    ${R.map((r, i) => ({ r, i })).filter(({ r }) => !MI.onlyIssues || r.bad || r.why.length || (r.srv && r.srv.replace.length) || !r.on).map(({ r, i }) => {
+      const what = r.bad ? `<span class="tag t-bad">Skipped</span> ${esc(r.bad)}`
+        : r.srv && r.srv.already ? '<span class="tag t-mute">Already imported</span>'
+        : (r.srv && r.srv.replace.length ? `Replaces ${r.srv.replace.map(p => `${p.type} ${tm(p.time)} <span class="muted">(${p.status.toLowerCase()})</span>`).join(', ')}` : 'Adds IN + OUT')
+          + r.why.map(w => `<div><span class="tag t-warn">Check</span> ${esc(w)}</div>`).join('');
+      return `<tr${r.on ? '' : ' style="opacity:.6"'}><td><input type="checkbox" ${r.on ? 'checked' : ''} ${r.bad || (r.srv && r.srv.already) ? 'disabled' : ''} onchange="MI.rows[${i}].on=this.checked;miRender()"></td>
+        <td class="muted">${r.line}</td><td>${esc(r.empId || r.idTxt)}</td><td>${esc(r.name || '')}${r.sheetName && r.name && miNorm(r.sheetName) !== miNorm(r.name) ? `<div class="muted">sheet: ${esc(r.sheetName)}</div>` : ''}</td>
+        <td>${r.date ? fmtD_(r.date) : ''}</td><td>${r.inHm || ''}</td><td>${r.outHm || ''}</td><td class="num">${r.hours ? r.hours.toFixed(2) : ''}</td><td>${r.store ? esc(branchName(r.store)) : `<span class="muted">${esc(r.branchTxt)}</span>`}</td><td>${what}</td></tr>`; }).join('')}
+    </tbody></table></div>
+    <p class="muted" style="margin-top:8px">Pay rules still apply to these shifts: 06:00–06:10 counts from 06:00, and hours stop at 03:00.</p>`;
+}
+async function miImport() {
+  const on = MI.rows.filter(r => r.on && !r.bad), label = $('#mi_label').value.trim();
+  if (!label) return toast('Enter a label', true);
+  const rep = on.reduce((s, r) => s + ((r.srv && r.srv.replace) || []).length, 0);
+  if (!confirm(`Add ${on.length} shift(s) as manual punches${rep ? ' and replace ' + rep + ' app punch(es)' : ''}?`)) return;
+  const btn = document.querySelector('#mi_out .btn.y'); if (btn) { btn.disabled = true; btn.textContent = 'Importing…'; }
+  try {
+    const r = await act({ action: 'importMissing', label, rows: on.map(x => ({ empId: x.empId, inT: x.inT, outT: x.outT, store: x.store, sheetName: x.sheetName })) });
+    const bad = (r.rows || []).filter(x => x.error);
+    openDrawer(`<div class="row"><h2 style="margin:0">Missing attendance imported</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
+      <p>${r.shifts} shift(s) added (${r.added} punches). ${r.replaced} app punch(es) replaced — they are in Review as rejected with the note “Replaced by ${esc(label)}”.</p>
+      ${bad.length ? `<div class="note">${bad.length} row(s) not imported: ${bad.map(x => esc(x.empId + ' — ' + x.error)).join('; ')}</div>` : ''}`);
+    MI.rows = [];
+  } catch (e) { if (btn) { btn.disabled = false; btn.textContent = 'Import'; } }
+}
 function pay() {
   const D = ST.D, b = ST.branch, isAdmin = D.role === 'admin' || D.role === 'hr';
   const R = D.pay.filter(x => branchFrac_(x, b) > 0 && (x.e.status === 'Active' || x.r.days > 0 || (D.v9[x.e.id] && Number(D.v9[x.e.id].net))));
@@ -1543,7 +1778,7 @@ function pay() {
   <div class="card" style="margin-top:14px">
     <div class="row" style="margin-bottom:12px"><h2 style="margin:0">Payroll · ${esc(D.monthLabel)}</h2><div class="sp"></div>
       <div style="width:200px">${branchSelect(b, "ST.branch=this.value;render()")}</div>
-            <button class="btn t" onclick="exportAttendance()">Attendance CSV (V9 format)</button><button class="btn t" onclick="exportPayroll()">Payroll CSV</button>${isAdmin ? `<button class="btn" onclick="exportPayrollERP()" title="Full ERP-format payroll register, including bank details — admin/HR only">Download Payroll Sheet (.xlsx)</button><button class="btn" onclick="exportPayrollWorkbook()" title="Employee Master, Attendance, Deduction/Addition Registers, Payroll and Branch Summary/Payment Advice in one file — admin/HR only">Download Full Month Workbook (.xlsx)</button>` : ''}</div>
+            ${isAdmin ? `<button class="btn" onclick="missingImport()">Import missing attendance</button>` : ''}<button class="btn t" onclick="exportAttendance()">Attendance CSV (V9 format)</button><button class="btn t" onclick="exportPayroll()">Payroll CSV</button>${isAdmin ? `<button class="btn" onclick="exportPayrollERP()" title="Full ERP-format payroll register, including bank details — admin/HR only">Download Payroll Sheet (.xlsx)</button><button class="btn" onclick="exportPayrollWorkbook()" title="Employee Master, Attendance, Deduction/Addition Registers, Payroll and Branch Summary/Payment Advice in one file — admin/HR only">Download Full Month Workbook (.xlsx)</button>` : ''}</div>
     ${b !== 'ALL' ? `<p class="muted" style="margin:-4px 0 10px">Figures below are this branch's share of each person's pay, by hours actually worked here this month — not their roster branch.</p>` : ''}
     <div class="scroll"><table><thead><tr><th>WAFF ID</th><th>Name</th><th>Branch</th><th>Type</th><th class="num">Days</th><th class="num">Hours</th><th class="num">Week-off days</th><th class="num">Base</th><th class="num">OT</th><th class="num">Deductions</th><th class="num">Additions</th><th class="num">NET</th>${D.hasV9 ? '<th class="num">V9 NET</th>' : ''}<th>Notes</th></tr></thead><tbody>
     ${R.map(x => { const { e, r, branchSplit: bs } = x; const f = branchFrac_(x, b); const net = r.net * f, base = r.base * f, ot = r.otPay * f, ded = r.dedT * f, add = r.addT * f;
@@ -1570,7 +1805,8 @@ function showCalc(id) {
     <div class="steps">
       <div class="step"><div>Shifts worked<div class="f">${sh.length} shifts on ${r.workDates} dates, ${r.halfDays} date(s) of ${D.config.halfDayHrs} h or less counted as ½ day${sh.some(s => s.imported) ? ' · from V9 attendance' : ''}</div></div><b>${r.days} days</b></div>
       <div class="step"><div>Hours on shift</div><b>${r.workH.toFixed(2)} h</b></div>
-      <div class="step"><div>Rate per hour<div class="f">${r.eligible ? rs(e.plan) + ' ÷ (' + r.calDays + ' days × ' + e.duty + ' h)' : 'daily rate ' + rs(e.dailyRate) + ' ÷ ' + e.duty + ' h (no paid week-off)'}</div></div><b>₹${r.rate.toFixed(2)}</b></div>
+      ${r.segments ? `<div class="note" style="margin:8px 0">Pay changed during the month — each part is paid at its own terms: ${r.segments.map(g => `<b>${fmtD_(g.from)} – ${fmtD_(g.to)}</b> ${g.payType} ${rs(g.plan)}${g.payType === 'FIXED' ? '' : ' (₹' + g.rate.toFixed(2) + '/h)'}: ${g.days} days, ${g.clockH.toFixed(2)} h → ${rs(g.base + g.otPay)}`).join(' · ')}</div>` : ''}
+      <div class="step"><div>Rate per hour${r.segments ? ' (from the last change)' : ''}<div class="f">${r.eligible ? rs(e.plan) + ' ÷ (' + r.calDays + ' days × ' + e.duty + ' h)' : 'daily rate ' + rs(e.dailyRate) + ' ÷ ' + e.duty + ' h (no paid week-off)'}</div></div><b>₹${r.rate.toFixed(2)}</b></div>
       ${e.payType === 'HOURLY' ? `<div class="step"><div>Paid week-off credit<div class="f">${r.creditDays} day(s) × ${e.duty} h · ${r.eligible ? r.creditSource : 'not eligible'}</div></div><b>${r.creditH} h</b></div>` : ''}
       <div class="step"><div>Base pay<div class="f">${r.basis}</div></div><b>${rs(r.base)}</b></div>
       ${r.ded.map(d => `<div class="step"><div>− ${esc(d.category)}<div class="f">${esc(d.note)}</div></div><b style="color:var(--bad)">−${rs(d.amount)}</b></div>`).join('')}

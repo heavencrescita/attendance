@@ -480,8 +480,67 @@ function weekOffDaysFromPlanner(plannerShifts, empId, pr) {
   return days.size;
 }
 
-// e: employee row; shifts: that employee's shifts dated inside the month; ctx: {month, cfg, ded, add, weekOff, plannerShifts}
+// Pay revisions (PayHistory). revs: one employee's rows sorted by effective date; a blank date = "before the first revision".
+// termsOn_ gives the terms in effect on a date (dates before the first dated row use the earliest row).
+const PAY_KEYS_ = ['payType', 'plan', 'duty', 'woEligible', 'woDays', 'dailyRate'];
+function payRevs_(hist, empId) {
+  return (hist || []).filter(r => r.empId === undefined || r.empId === empId).slice().sort((a, b) => String(a.effective || '').localeCompare(String(b.effective || '')));
+}
+function termsOn_(e, revs, ymd) {
+  if (!revs || !revs.length) return e;
+  let t = revs[0]; revs.forEach(r => { if (!r.effective || String(r.effective) <= ymd) t = r; });
+  const o = Object.assign({}, e); PAY_KEYS_.forEach(k => { if (t[k] !== undefined && t[k] !== '') o[k] = t[k]; }); return o;
+}
+// ctx.payRevs: this employee's revisions (omit for a month paid on its own snapshot). The month is paid on the terms in
+// effect on its first day; a revision dated inside the month splits it: days and hours before the date at the old terms,
+// from the date at the new ones. Week-off credit and OT are worked out for the whole month (as before), credit shared by
+// calendar days, OT taken from the latest hours.
 function calcPay(e, shifts, ctx) {
+  const revs = ctx.payRevs || [], pr = periodRange(ctx.month);
+  if (!revs.length) return calcPay1_(e, shifts, ctx);
+  const cuts = [...new Set(revs.map(r => String(r.effective || '')).filter(d => d > pr.startDate && d <= pr.endDate))].sort();
+  if (!cuts.length) return calcPay1_(termsOn_(e, revs, pr.startDate), shifts, ctx);
+  const eEnd = termsOn_(e, revs, pr.endDate), whole = calcPay1_(eEnd, shifts, ctx);
+  const cfg = ctx.cfg, calDays = whole.calDays, workDays = whole.workDays, halfH = Number(cfg.halfDayHrs || 4), otMult = Number(cfg.otMultiplier || 1);
+  const bounds = [pr.startDate].concat(cuts), dayMs = 86400000;
+  const nextDay = d => new Date(new Date(d + 'T00:00:00Z').getTime() + dayMs).toISOString().slice(0, 10);
+  const prevDay = d => new Date(new Date(d + 'T00:00:00Z').getTime() - dayMs).toISOString().slice(0, 10);
+  const segs = bounds.map((from, i) => {
+    const to = i + 1 < bounds.length ? prevDay(bounds[i + 1]) : pr.endDate;
+    const t = termsOn_(e, revs, from), ws = shifts.filter(x => x.hours > 0 && x.date >= from && x.date <= to);
+    const dayH = {}; ws.forEach(x => { dayH[x.date] = (dayH[x.date] || 0) + x.hours; });
+    const dates = Object.keys(dayH), days = dates.length - 0.5 * dates.filter(d => dayH[d] <= halfH).length;
+    const nDays = Math.round((new Date(to + 'T00:00:00Z') - new Date(from + 'T00:00:00Z')) / dayMs) + 1;
+    const duty = Number(t.duty) || 9, plan = Number(t.plan) || 0, elig = t.woEligible !== 'No';
+    const rate = elig ? plan / (calDays * duty) : (Number(t.dailyRate) || plan / calDays) / duty;
+    return { from, to, t, payType: t.payType, plan, duty, rate, elig, clockH: ws.reduce((s, x) => s + x.hours, 0), days, frac: nDays / pr.days, otH: 0 };
+  });
+  // OT: whole-month OT hours, taken from the latest hourly hours backwards
+  let ot = whole.otH;
+  for (let i = segs.length - 1; i >= 0 && ot > 0; i--) if (segs[i].payType !== 'FIXED') { segs[i].otH = Math.min(ot, segs[i].clockH); ot -= segs[i].otH; }
+  const active = e.status === 'Active';
+  let base = 0, otPay = 0, capLeft = workDays;
+  segs.forEach(s => {
+    if (s.payType === 'FIXED') {
+      const d = Math.min(s.days, Math.max(0, capLeft)); capLeft -= d;
+      s.base = active ? s.plan / workDays * d : 0; s.otPay = 0; s.creditH = 0;
+      s.basis = `₹${inr(s.plan)} ÷ ${workDays} × ${d}`;
+    } else {
+      s.creditH = s.elig ? whole.creditDays * s.frac * s.duty : 0;
+      s.base = active ? s.rate * (s.clockH + s.creditH - s.otH) : 0; s.otPay = active ? s.otH * s.rate * otMult : 0;
+      s.basis = `(${s.clockH.toFixed(2)} h + ${s.creditH.toFixed(2)} h week-off − ${s.otH.toFixed(2)} h OT) × ₹${s.rate.toFixed(2)}/h`;
+    }
+    base += s.base; otPay += s.otPay;
+  });
+  const fmt = d => Number(d.slice(8, 10)) + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(d.slice(5, 7)) - 1];
+  const gross = base + otPay + whole.addT - whole.dedT, net = active ? excelRound(gross / 10) * 10 : 0;
+  return Object.assign({}, whole, { base, otPay, gross, net, payable: Math.max(0, net), carry: Math.max(0, -net),
+    creditH: segs.reduce((s, x) => s + x.creditH, 0),
+    basis: segs.map(s => `${fmt(s.from)}–${fmt(s.to)}: ${s.basis}`).join(' + '),
+    segments: segs.map(s => ({ from: s.from, to: s.to, payType: s.payType, plan: s.plan, rate: s.rate, clockH: s.clockH, days: s.days, otH: s.otH, creditH: s.creditH, base: s.base, otPay: s.otPay })) });
+}
+// e: employee row; shifts: that employee's shifts dated inside the month; ctx: {month, cfg, ded, add, weekOff, plannerShifts}
+function calcPay1_(e, shifts, ctx) {
   // calDays: pass ctx.calDays explicitly once the caller knows whether this month was paid on the old
   // calendar-month convention or the new 15th–14th cycle (Code.gs computes this from V9Ref history).
   // Falls back to plain calendar days of the named month when not given — e.g. in tests against months
@@ -538,7 +597,7 @@ function branchSplit(shifts) {
   if (!tot) return null;
   return Object.keys(by).map(b => ({ branch: b, hrs: by[b], frac: by[b] / tot })).sort((a, b) => b.frac - a.frac);
 }
-if (typeof module !== 'undefined') module.exports = { buildShifts, workDay_, importedShifts, calcPay, daysInMonth, branchSplit, graceAdjustEpoch_, periodRange, periodOf, capOutEpoch_, weekOffDaysFromPlanner };
+if (typeof module !== 'undefined') module.exports = { buildShifts, workDay_, importedShifts, calcPay, calcPay1_, termsOn_, payRevs_, daysInMonth, branchSplit, graceAdjustEpoch_, periodRange, periodOf, capOutEpoch_, weekOffDaysFromPlanner };
 
 const API = 'https://script.google.com/macros/s/AKfycbzZzIRS-eO9MykhaJ9MEnDy32U5HEWOyf_WioqUlzUulfICsZ1Gm6ohePmuBmDYdAKx/exec';
 const $ = id => document.getElementById(id);
@@ -599,7 +658,10 @@ function derive() {
   // A month taken from the payroll workbook is paid on the terms of that month
   const v0 = D.v9, emp = Object.assign({}, e);
   if (v0 && v0.plan !== '' && v0.plan != null) Object.assign(emp, { payType: v0.payType || e.payType, plan: Number(v0.plan), duty: Number(v0.duty) || e.duty, woEligible: v0.woEligible || e.woEligible, woDays: v0.woDays === '' ? e.woDays : v0.woDays, dailyRate: Number(v0.dailyRate) || 0, status: v0.status || e.status });
-  D.emp = emp;
+  // Otherwise the month follows the pay revisions by date (the terms shown are the ones in effect at the month's end).
+  const revs = v0 && v0.plan !== '' && v0.plan != null ? [] : payRevs_(e.payHistory);
+  D.payRevs = revs;
+  D.emp = revs.length ? termsOn_(emp, revs, D.periodEnd || periodRange(D.month).endDate) : emp;
   D.shifts = shifts;
   // Punches that are recorded but not (yet) counted — shown on the day instead of a blank "not worked".
   const notes = {}, note = (p, text, kind) => { const d = dayOf_(p), t = istParts(p.time); if (periodOf(d) !== D.month) return; (notes[d] = notes[d] || []).push({ id: p.punchId, time: t.time, type: p.type, text, kind }); };
@@ -618,7 +680,7 @@ function derive() {
   buildShifts(D.punches || []).issues.forEach(i => { if ((i.kind === 'Missing OUT' || i.kind === 'OUT without IN') && !fixIds[i.punch.punchId]) note(i.punch, 'Saved — counts once the punch waiting for HR is approved', 'wait'); });
   Object.keys(notes).forEach(d => notes[d].sort((a, b) => a.time.localeCompare(b.time)));
   D.notes = notes;
-  D.calc = calcPay(emp, shifts, { month: D.month, cfg: D.config, ded: D.deductions, add: D.additions, weekOff: D.weekOff, calDays: D.calDays });
+  D.calc = calcPay(emp, shifts, { month: D.month, cfg: D.config, ded: D.deductions, add: D.additions, weekOff: D.weekOff, calDays: D.calDays, payRevs: revs });
   // Pay is shown only for months the office has released; the server sends no pay data otherwise
   const v = D.v9;
   D.final = !!(D.released && v);
@@ -750,6 +812,11 @@ function payHistory() {
   return `<div class="panel" style="margin-top:14px"><h2>Take-home by month</h2><p class="lead">Tap a month to open its payslip.</p>
     <div class="bars">${H.map(h => `<button class="bar ${h.month === D.month ? 'on' : ''}" onclick="openSlip('${h.month}')" aria-label="${monLbl(h.month)}: ${rs(h.net)}"><b>${rs(h.net)}</b><i style="height:${Math.max(4, h.net / mx * 110)}px"></i><span>${MN[Number(h.month.slice(5)) - 1].slice(0, 3)}</span></button>`).join('')}</div></div>`;
 }
+// "Your pay changed this month: …" when a revision falls inside the month.
+function revNote(c) {
+  if (!c.segments) return '';
+  return ' Your pay changed this month: ' + c.segments.map(s => `${dShort(s.from).slice(0, -5)}–${dShort(s.to).slice(0, -5)} at ${s.payType === 'FIXED' ? rs(s.plan) + ' a month (fixed)' : '₹' + s.rate.toFixed(2) + ' an hour (' + rs(s.plan) + ' a month)'}`).join(', ') + '.';
+}
 function liveEstimateSlip() {
   const D = U.D, e = D.emp, c = D.calc;
   const rate = e.payType === 'FIXED' ? `Fixed salary of ${rs(e.plan)} a month, paid for days worked out of ${c.workDays} working days.`
@@ -760,14 +827,14 @@ function liveEstimateSlip() {
     <div class="ln"><div class="k">${e.payType === 'FIXED' ? 'Salary for days worked' : 'Pay for hours worked'}<small>${(+c.days).toLocaleString('en-IN')} days · ${Math.round(D.hours)} hours</small></div><div class="v">${rs(c.base)}</div></div>
     <div class="ln"><div class="k">Overtime</div><div class="v">${rs(c.otPay)}</div></div>
     <div class="net"><b>Estimated so far</b><span class="num">${rs(Math.max(0, c.net))}</span></div>
-    <p class="how">This is a live estimate from your punches, not a final payslip. Deductions, bonuses and week-off credit aren't included yet — they're added once the office finalizes and releases ${monLbl(D.month)}. ${rate}</p>
+    <p class="how">This is a live estimate from your punches, not a final payslip. Deductions, bonuses and week-off credit aren't included yet — they're added once the office finalizes and releases ${monLbl(D.month)}. ${rate}${revNote(c)}</p>
    </div></div>`;
 }
 function pay() {
   const D = U.D, e = D.emp, c = D.calc, P = D.pay;
   if (!D.final) { $('main').innerHTML = (D.month >= periodOf(todayIST()) ? liveEstimateSlip() : notReleased()) + payHistory(); return; }
   const rate = e.payType === 'FIXED' ? `Fixed salary of ${rs(e.plan)} a month, paid for days worked out of ${c.workDays} working days.`
-    : `Hourly pay at ${rs(c.rate)} an hour (₹${Number(e.plan).toLocaleString('en-IN')} a month ÷ ${c.calDays} days ÷ ${e.duty} hours). ${c.creditDays ? `Includes ${c.creditDays} paid week-off day${c.creditDays > 1 ? 's' : ''}.` : ''}`;
+    : `Hourly pay at ${rs(c.rate)} an hour (₹${Number(e.plan).toLocaleString('en-IN')} a month ÷ ${c.calDays} days ÷ ${e.duty} hours). ${c.creditDays ? `Includes ${c.creditDays} paid week-off day${c.creditDays > 1 ? 's' : ''}.` : ''}` + revNote(c);
   $('main').innerHTML = `
   <div class="slip"><div class="slip-head"><i class="lgimg" aria-hidden="true"></i><div><b>Payslip · ${monLbl(D.month)}</b><span>${esc(e.name)} · ${e.id} · ${esc(e.branchName)}</span></div></div>
    <div class="slip-body">
@@ -896,7 +963,7 @@ function me() {
   $('main').innerHTML = `
   <div class="panel"><h2>Work</h2>
     <dl class="kv" style="margin-top:10px"><dt>WAFF number</dt><dd>${e.id}</dd><dt>Branch</dt><dd>${esc(e.branchName)}</dd>
-      <dt>Pay type</dt><dd>${e.payType === 'FIXED' ? 'Fixed monthly' : 'Hourly'}</dd><dt>${e.payType === 'FIXED' ? 'Monthly salary' : 'Planned monthly pay'}</dt><dd>${rs(e.plan)}</dd><dt>Shift length</dt><dd>${e.duty} hours</dd></dl>
+      <dt>Pay type</dt><dd>${e.payType === 'FIXED' ? 'Fixed monthly' : 'Hourly'}</dd><dt>${e.payType === 'FIXED' ? 'Monthly salary' : 'Planned monthly pay'}</dt><dd>${rs(e.plan)}</dd><dt>Shift length</dt><dd>${e.duty} hours</dd>${(e.payHistory || []).filter(r => r.effective).length ? `<dt>Pay changes</dt><dd>${payRevs_(e.payHistory).filter(r => r.effective).map(r => `From ${dShort(r.effective)}: ${rs(r.plan)}${r.payType === 'FIXED' ? ' fixed' : ''}`).join('<br>')}</dd>` : ''}</dl>
     <p class="muted" style="font-size:13px;margin:12px 0 0">Your manager updates these. If something is wrong, tell your manager.</p></div>
   <div class="panel"><div class="row"><h2 style="margin:0">Personal and bank details</h2><div class="sp"></div><button class="btn btn-ghost" onclick="editSheet()">Update</button></div>
     <dl class="kv" style="margin-top:12px">${FIELDS.map(([k, l]) => `<dt>${l}</dt><dd>${v(k)}</dd>`).join('')}</dl>
