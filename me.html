@@ -108,7 +108,10 @@ main{max-width:560px;margin:0 auto;padding:18px 16px calc(96px + env(safe-area-i
 .cell.pend{background:repeating-linear-gradient(135deg,#b77d2b 0 5px,#e0a33a 5px 10px);box-shadow:inset 0 3px 5px rgba(80,45,5,.45);color:#fff}
 .cell.attn::before{content:"";position:absolute;left:3px;top:3px;width:7px;height:7px;border-radius:50%;background:#e0452b;box-shadow:0 0 0 1.5px #fff}
 .lg-pend{background:repeating-linear-gradient(135deg,#b77d2b 0 3px,#e0a33a 3px 6px)}
-.pnote{font-size:14px}.pnote.wait div:last-child{color:#9a6500}.pnote.fix div:last-child{color:#b3261e}
+.pnote{font-size:14px}.pnote.wait div:last-child{color:#9a6500}.pnote.fix div:last-child{color:#b3261e}.pnote.info div:last-child{color:var(--muted)}
+.attn .it{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--line);font-size:14.5px;line-height:1.4}.attn .it:first-of-type{border-top:0}
+.attn .it i{flex:none;width:9px;height:9px;border-radius:50%;margin-top:6px;background:var(--muted)}.attn .it.bad i{background:var(--bad)}.attn .it.wait i{background:var(--warn)}
+.attn .it .btn{flex:none;padding:6px 12px;font-size:13px;margin-left:auto}
 .lg-none{background:#b77d2b;box-shadow:inset 0 2px 3px rgba(80,45,5,.5)}.lg-plan{position:relative;background:#b77d2b}.lg-plan::after{content:"";position:absolute;right:2px;bottom:2px;width:5px;height:5px;border-radius:50%;background:#2a1a14}
 
 .day{margin-top:14px;border-radius:16px;background:var(--bg);padding:14px}
@@ -371,10 +374,69 @@ function capOutEpoch_(dateStr, hm, epoch) {
   return (mins >= 180 && mins < 240) ? new Date(dateStr + 'T03:00:00+05:30').getTime() : epoch;
 }
 
-// Pair punches into shifts for one employee. Returns {shifts, issues}.
+// Since WORKDAY_FROM a work day runs 04:00 → 04:00 IST (the self-service punch-out cutoff) and is ONE shift: the first
+// counted IN to the last counted OUT. Retry taps in between no longer split it. A gap between an OUT and the next IN
+// counts as work up to BREAK_FREE_MIN and is deducted whole when longer (an unpaid break). An OUT within STRAY_MIN
+// before the day's first IN, or a lone IN within STRAY_MIN after its last OUT, is a retry tap and is ignored.
+// Earlier work days keep strict IN/OUT pairing, so months already paid don't move. Mirrors dayCheck_ in Code.gs.
+const WORKDAY_FROM = '2026-12-01', BREAK_FREE_MIN = 30, STRAY_MIN = 30;
+function workDay_(epoch) { return new Date(Number(epoch) + 1.5 * 3600000).toISOString().slice(0, 10); }   // IST minus 4 h
+function workDayEnd_(wd) { return new Date(wd + 'T04:00:00+05:30').getTime() + 864e5; }
+// The day a punch belongs to: its work day (04:00 → 04:00) since WORKDAY_FROM, its calendar date before that.
+function dayOf_(p) { const wd = workDay_(p.epoch); return wd >= WORKDAY_FROM ? wd : String(p.time).slice(0, 10); }
+// Pair punches into shifts for one employee. Returns {shifts, issues, ignored}.
 function buildShifts(punches, now) {
   now = now || Date.now();
   const ps = punches.filter(p => COUNTED.includes(p.status)).sort((a, b) => Number(a.epoch) - Number(b.epoch));
+  const r = pairShifts_(ps.filter(p => workDay_(p.epoch) < WORKDAY_FROM), now);
+  r.ignored = [];
+  const days = {}; ps.filter(p => workDay_(p.epoch) >= WORKDAY_FROM).forEach(p => (days[workDay_(p.epoch)] = days[workDay_(p.epoch)] || []).push(p));
+  Object.keys(days).sort().forEach(wd => dayShift_(wd, days[wd], now, r));
+  return r;
+}
+function dayShift_(wd, ps, now, r) {
+  const ep = p => Number(p.epoch), stray = (p, why) => r.ignored.push({ punch: p, date: wd, why });
+  const i0 = ps.findIndex(p => p.type === 'IN');
+  ps.slice(0, i0 < 0 ? ps.length : i0).forEach(p => {
+    if (i0 >= 0 && ep(ps[i0]) - ep(p) <= STRAY_MIN * 60000) stray(p, 'extra tap just before the punch IN'); else r.issues.push({ kind: 'OUT without IN', punch: p });
+  });
+  if (i0 < 0) return;
+  let j = -1; for (let k = ps.length - 1; k > i0; k--) if (ps[k].type === 'OUT') { j = k; break; }
+  const over = now >= workDayEnd_(wd);
+  if (j < 0) {   // no OUT yet after the first IN
+    r.issues.push({ kind: over ? 'Missing OUT' : 'On shift now', punch: ps[i0] });
+    ps.slice(i0 + 1).forEach(p => stray(p, 'extra tap'));
+    return;
+  }
+  const tail = ps.slice(j + 1);   // INs after the day's last OUT
+  // Still today, and the IN came minutes after the OUT: a retry tap — they are still on shift since the first IN.
+  if (!over && tail.length && ep(tail[0]) - ep(ps[j]) <= STRAY_MIN * 60000) {
+    r.issues.push({ kind: 'On shift now', punch: ps[i0] });
+    ps.slice(i0 + 1).forEach(p => stray(p, 'extra tap'));
+    return;
+  }
+  const first = ps[i0], last = ps[j], breaks = []; let inside = true, outAt = 0, brk = 0;
+  for (let k = i0 + 1; k <= j; k++) {
+    const p = ps[k];
+    if (p.type === 'OUT') { if (inside) { inside = false; outAt = ep(p); } }
+    else if (!inside) {
+      inside = true;
+      const g = ep(p) - outAt;
+      if (g > BREAK_FREE_MIN * 60000) { brk += g; breaks.push({ from: new Date(outAt + 19800000).toISOString().slice(11, 16), to: istParts(p.time).time, min: Math.round(g / 60000) }); }
+    }
+  }
+  const i = istParts(first.time), o = istParts(last.time);
+  r.shifts.push({ date: wd, day: Number(wd.slice(8, 10)), in: i.time, out: o.time + (o.date !== wd ? ' +1' : ''),
+    hours: Math.max(0, capOutEpoch_(o.date, o.time, ep(last)) - graceAdjustEpoch_(ep(first), i.time) - brk) / 3600000,
+    store: first.store, inPunch: first, outPunch: last, breaks, breakMin: Math.round(brk / 60000), taps: j - i0 + 1, workDay: true });
+  if ((ep(last) - ep(first)) / 3600000 > LONG_SHIFT_H) r.issues.push({ kind: 'Very long shift — check', punch: first, counted: true });
+  if (!tail.length) return;
+  if (!over) r.issues.push({ kind: 'On shift now', punch: tail[0] });
+  else if (ep(tail[0]) - ep(last) <= STRAY_MIN * 60000) tail.forEach(p => stray(p, 'extra tap just after the punch OUT'));
+  else { r.issues.push({ kind: 'Missing OUT', punch: tail[0] }); tail.slice(1).forEach(p => stray(p, 'extra tap')); }
+}
+// Strict IN/OUT pairing (work days before WORKDAY_FROM).
+function pairShifts_(ps, now) {
   const shifts = [], issues = []; let open = null;
   for (const p of ps) {
     if (p.type === 'IN') {
@@ -476,7 +538,7 @@ function branchSplit(shifts) {
   if (!tot) return null;
   return Object.keys(by).map(b => ({ branch: b, hrs: by[b], frac: by[b] / tot })).sort((a, b) => b.frac - a.frac);
 }
-if (typeof module !== 'undefined') module.exports = { buildShifts, importedShifts, calcPay, daysInMonth, branchSplit, graceAdjustEpoch_, periodRange, periodOf, capOutEpoch_, weekOffDaysFromPlanner };
+if (typeof module !== 'undefined') module.exports = { buildShifts, workDay_, importedShifts, calcPay, daysInMonth, branchSplit, graceAdjustEpoch_, periodRange, periodOf, capOutEpoch_, weekOffDaysFromPlanner };
 
 const API = 'https://script.google.com/macros/s/AKfycbzZzIRS-eO9MykhaJ9MEnDy32U5HEWOyf_WioqUlzUulfICsZ1Gm6ohePmuBmDYdAKx/exec';
 const $ = id => document.getElementById(id);
@@ -540,8 +602,11 @@ function derive() {
   D.emp = emp;
   D.shifts = shifts;
   // Punches that are recorded but not (yet) counted — shown on the day instead of a blank "not worked".
-  const notes = {}, note = (p, text, kind) => { const t = istParts(p.time); if (periodOf(t.date) !== D.month) return; (notes[t.date] = notes[t.date] || []).push({ id: p.punchId, time: t.time, type: p.type, text, kind }); };
+  const notes = {}, note = (p, text, kind) => { const d = dayOf_(p), t = istParts(p.time); if (periodOf(d) !== D.month) return; (notes[d] = notes[d] || []).push({ id: p.punchId, time: t.time, type: p.type, text, kind }); };
   (D.punches || []).filter(p => p.status === 'FLAGGED').forEach(p => note(p, 'Waiting for HR approval — not counted yet', 'wait'));
+  // Punches set aside (HR did not accept them, or a correction replaced them) used to vanish from here without a word.
+  (D.punches || []).filter(p => p.status === 'REJECTED').forEach(p => note(p, (p.why || 'Not counted') + '.', /^Replaced|^Removed/.test(p.why || '') ? 'info' : 'fix'));
+  (buildShifts(D.punches || []).ignored || []).forEach(i => note(i.punch, 'Extra tap — ignored. Your day counts from the first IN to the last OUT.', 'info'));
   // Pair as if pending punches were approved, so an OUT whose IN is only waiting for HR isn't called "no IN found".
   buildShifts((D.punches || []).map(p => p.status === 'FLAGGED' ? Object.assign({}, p, { status: 'APPROVED' }) : p)).issues.forEach(i => {
     if (i.kind === 'Missing OUT') note(i.punch, 'No punch OUT recorded — report the time you left', 'fix');
@@ -600,7 +665,7 @@ function go(t) { U.tab = t; render(); window.scrollTo({ top: t === 'home' ? 0 : 
 function dayInfo(ymd) {
   const D = U.D, sh = D.shifts.filter(s => s.date === ymd && s.hours > 0), h = sh.reduce((s, x) => s + x.hours, 0);
   const plan = (D.planned || []).filter(p => p.date === ymd), notes = (D.notes || {})[ymd] || [];
-  const fix = notes.some(n => n.kind !== 'now');
+  const fix = notes.some(n => n.kind === 'wait' || n.kind === 'fix');
   return { sh, h, plan, notes, fix, cls: (!sh.length ? (fix ? 'pend' : '') : h <= Number(D.config.halfDayHrs || 4) ? 'half' : 'full') + (sh.length && fix ? ' attn' : '') };
 }
 function waffle() {
@@ -622,7 +687,7 @@ function dayBox() {
   if (!U.sel) return '';
   const inf = dayInfo(U.sel), D = U.D;
   return `<div class="day" id="daybox"><h3>${dayLbl(U.sel)}</h3>
-    ${inf.sh.map(s => `<div class="shift"><div class="t num">${s.in} – ${s.out}</div><div class="sp"></div><div class="muted">${(+s.hours).toFixed(1)} h · ${esc(D.stores[s.store] || s.store || '')}</div></div>${s.pmCapped ? `<div class="shift pnote wait"><div class="t num">Paid to ${s.pmCapped.paidTo}</div><div class="sp"></div><div>The next shift started at ${s.pmCapped.nextIn}, so time after a 15-min handover is not paid (${(+s.clockH).toFixed(1)} h clocked). Ask your manager if you stayed on duty.</div></div>` : ''}`).join('')}
+    ${inf.sh.map(s => `<div class="shift"><div class="t num">${s.in} – ${s.out}</div><div class="sp"></div><div class="muted">${(+s.hours).toFixed(1)} h · ${esc(D.stores[s.store] || s.store || '')}</div></div>${s.breakMin ? `<div class="shift pnote info"><div class="t num">Break</div><div class="sp"></div><div>${esc(s.breaks.map(k => k.from + '–' + k.to).join(', '))} (${s.breakMin} min) is not paid — breaks over 30 min are taken off.</div></div>` : ''}${s.pmCapped ? `<div class="shift pnote wait"><div class="t num">Paid to ${s.pmCapped.paidTo}</div><div class="sp"></div><div>The next shift started at ${s.pmCapped.nextIn}, so time after a 15-min handover is not paid (${(+s.clockH).toFixed(1)} h clocked). Ask your manager if you stayed on duty.</div></div>` : ''}`).join('')}
     ${inf.notes.map(n => `<div class="shift pnote ${n.kind}"><div class="t num">${n.type} ${n.time}</div><div class="sp"></div><div>${esc(n.text)}</div></div>`).join('')}
     ${!inf.sh.length && !inf.notes.length ? '<div class="muted">No punches on this day.</div>' : ''}
     ${inf.plan.map(p => `<div class="muted" style="margin-top:6px">Planned: ${p.type === 'WEEKOFF' ? 'Week off (paid)' : p.type === 'LEAVE' ? 'Leave (unpaid)' : p.start + '–' + p.end + ' at ' + esc(p.store)}</div>`).join('')}
@@ -634,6 +699,7 @@ function home() {
   const D = U.D, up = U.shifts.filter(s => s.canAnswer).slice(0, 1)[0], pendReq = (D.requests || []).filter(r => r.status === 'PENDING').length;
   const pend = U.shifts.filter(s => s.status === 'PENDING' && s.canAnswer).length;
   $('main').innerHTML = `
+  ${attention()}
   ${pend ? `<div class="panel" style="border-color:var(--syrup)"><div class="row"><div><b>${pend} planned shift${pend > 1 ? 's need' : ' needs'} your answer</b><div class="ta">ஷிஃப்டுகளுக்கு பதில் தேவை</div></div><div class="sp"></div><button class="btn btn-syrup" onclick="go('shifts')">Answer</button></div></div>` : ''}
   <div class="panel"><h2>${monLbl(D.month)} at a glance</h2><p class="lead">Tap a day to see your punches.</p>${waffle()}${dayBox()}</div>
   ${D.final ? `<div class="panel"><div class="row"><div><h2 style="margin:0">Your pay for ${monLbl(D.month)}</h2><div class="muted" style="font-size:14px">Final figures, as paid</div></div></div>
@@ -645,12 +711,20 @@ function home() {
   ${up ? `<div class="panel"><h2>Next planned ${up.type === 'WEEKOFF' ? 'week off' : up.type === 'LEAVE' ? 'leave' : 'shift'}</h2><div class="row" style="margin-top:6px"><div><b style="font-size:17px">${dayLbl(up.date)}${up.type === 'WORK' ? ', ' + up.start + '–' + up.end : ''}</b><div class="muted">${up.type === 'WEEKOFF' ? 'Paid' : up.type === 'LEAVE' ? 'Unpaid' : esc(up.store)}</div></div><div class="sp"></div>${stTag(up.status)}</div></div>` : ''}
   ${pendReq ? `<div class="panel"><b>${pendReq} request${pendReq > 1 ? 's are' : ' is'} waiting for your manager.</b> <button class="btn btn-quiet" onclick="go('me')">View</button></div>` : ''}`;
 }
+// Sent by the server at every sign-in (alerts_ in Code.gs): tries that did not save, punches waiting on or turned down by
+// HR, days missing an IN or OUT, and requests. The same list shows on the punch page after login.
+function attention() {
+  const A = U.D.alerts || []; if (!A.length) return '';
+  return `<div class="panel attn" style="border-color:var(--bad)"><h2 style="margin:0 0 2px">Needs your attention</h2><div class="ta" style="margin-bottom:6px">கவனிக்க வேண்டியவை</div>
+    ${A.map(a => `<div class="it ${a.level}"><i></i><div>${esc(a.text)}</div>${a.date && /^(NOT_SAVED|REJECTED|MISSING_OUT|OUT_NO_IN|REQ_REJECTED)$/.test(a.kind) ? `<button class="btn btn-quiet" onclick="attnGo('${a.date}')">${periodOf(a.date) === U.D.month ? 'See day' : 'Report'}</button>` : a.kind === 'REQ_PENDING' ? `<button class="btn btn-quiet" onclick="go('me')">View</button>` : a.date && periodOf(a.date) === U.D.month ? `<button class="btn btn-quiet" onclick="attnGo('${a.date}')">See day</button>` : ''}</div>`).join('')}</div>`;
+}
+function attnGo(d) { if (periodOf(d) !== U.D.month) return fixSheet(d); U.sel = d; render(); const el = $('daybox'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
 function att() {
-  const D = U.D, days = [...new Set(D.shifts.filter(s => s.hours > 0).map(s => s.date))].sort().reverse();
-  $('main').innerHTML = `<div class="panel"><h2>Attendance</h2><p class="lead">${days.length} day${days.length === 1 ? '' : 's'} worked in ${monLbl(D.month)} · ${Math.round(D.hours)} hours</p>${waffle()}${dayBox()}
+  const D = U.D, days = [...new Set(D.shifts.filter(s => s.hours > 0).map(s => s.date).concat(Object.keys(D.notes || {}).filter(d => D.notes[d].some(n => n.kind === 'wait' || n.kind === 'fix'))))].sort().reverse();
+  $('main').innerHTML = `<div class="panel"><h2>Attendance</h2><p class="lead">${(n => n + ' day' + (n === 1 ? '' : 's'))(new Set(D.shifts.filter(s => s.hours > 0).map(s => s.date)).size)} worked in ${monLbl(D.month)} · ${Math.round(D.hours)} hours</p>${waffle()}${dayBox()}
     <button class="btn btn-ghost wide" style="margin-top:14px" onclick="fixSheet()">Report a wrong or missing punch</button></div>
   <div class="panel"><h2>Every shift</h2>
-    ${days.map(d => { const inf = dayInfo(d); return `<div class="shift" style="flex-wrap:wrap"><div style="min-width:120px"><b>${dayLbl(d)}</b></div><div class="num">${inf.sh.map(s => s.in + '–' + s.out).join(', ')}</div><div class="sp"></div><b class="num">${inf.h.toFixed(1)} h</b></div>`; }).join('') || '<p class="muted">No shifts recorded this month yet.</p>'}</div>`;
+    ${days.map(d => { const inf = dayInfo(d); return `<div class="shift" style="flex-wrap:wrap;cursor:pointer" onclick="attnGo('${d}')"><div style="min-width:120px"><b>${dayLbl(d)}</b></div><div class="num">${inf.sh.map(s => s.in + '–' + s.out).join(', ')}</div>${inf.fix ? `<span class="tag ${inf.notes.some(n => n.kind === 'fix') ? 't-bad' : 't-warn'}">${inf.notes.some(n => n.kind === 'fix') ? 'Needs fixing' : 'Waiting for HR'}</span>` : ''}<div class="sp"></div><b class="num">${inf.h.toFixed(1)} h</b></div>`; }).join('') || '<p class="muted">No shifts recorded this month yet.</p>'}</div>`;
 }
 function liveEstimatePanel() {
   const D = U.D, c = D.calc;

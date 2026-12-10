@@ -41,6 +41,14 @@ const FACE_LEARN_MIN = 0.15;         // closer than this to an existing referenc
 // face is learned as a new reference (HR has looked at it). Only near misses are kept — past this score it is more
 // likely a different person or an unusable photo, and approving it must not teach the system that face.
 const FACE_SAMPLE_MAX = 0.65;
+// Work days (since WORKDAY_FROM): a day runs 04:00 → 04:00 IST (the punch-out cutoff) and counts as ONE shift, first
+// IN to last OUT; gaps over 30 min between an OUT and the next IN are unpaid breaks (payroll, client side). A lone IN within STRAY_MIN
+// after the day's last OUT (or an OUT within STRAY_MIN before its first IN) is a retry tap and ignored. Mirrors
+// buildShifts in admin.html / me.html.
+const WORKDAY_FROM = '2026-12-01';
+const STRAY_MIN = 30;
+const REVIEW_OVERDUE_H = 48;         // a punch waiting for HR longer than this is called out to the employee and to HR
+const ALERT_DAYS = 14;               // login reminders look back this far
 
 const SHEETS = {
   Stores:    ['code', 'name', 'lat', 'lng', 'radiusM', 'active', 'updatedAt', 'updatedBy', 'capturedBy', 'capturedAt', 'outsideId', 'insideId', 'locked'],
@@ -61,7 +69,10 @@ const SHEETS = {
   Config:    ['key', 'value'],
   Audit:     ['time', 'user', 'action', 'detail'],
   FaceSamples: ['punchId', 'empId', 'descriptor', 'createdAt'],
-  FaceCheckFailures: ['ts', 'empId', 'name', 'store', 'kind', 'message', 'maxFaces', 'durationMs', 'steps', 'cameraLabel', 'ua']
+  FaceCheckFailures: ['ts', 'empId', 'name', 'store', 'kind', 'message', 'maxFaces', 'durationMs', 'steps', 'cameraLabel', 'ua'],
+  // Every punch try and how it ended (SAVED / DUPLICATE / NOT_SAVED, or NO_ANSWER when the phone never heard back and
+  // reported it at the next login). `at` is the epoch of the try itself. This is what answers "I punched but it isn't there".
+  PunchAttempts: ['ts', 'at', 'attemptId', 'empId', 'outcome', 'type', 'punchId', 'status', 'error', 'ua']
 };
 const DEFAULT_CONFIG = { goodAccuracyM: 50, defaultRadiusM: 50, halfDayHrs: 4, weekOffsPerMonth: 4, otMultiplier: 1, maxCaptureAccM: 30 };
 
@@ -84,7 +95,7 @@ function doPost(e) {
 }
 
 const ACTIONS = {
-  staffStatus: staffStatus_, punch: punch_,
+  staffStatus: staffStatus_, punch: punch_, tracePunches: tracePunches_,
   login: login_, logout: logout_, bootstrap: bootstrap_,
   saveEmployee: saveEmployee_, resetPin: resetPin_, bulkPins: bulkPins_,
   saveStore: saveStore_, reviewPunch: reviewPunch_, addManualPunch: addManualPunch_, editPunch: editPunch_,
@@ -103,15 +114,49 @@ function staffStatus_(p) {
   const emp = checkPin_(p.id, p.pin);
   const open = openShift_(emp.id, Date.now());
   const last = lastPunch_(emp.id);
+  // Tries the phone sent but never got an answer for (dropped connection, app closed while saving). The server may
+  // have saved them anyway — log only the ones it has no record of, so the trace and the reminders can see them.
+  if (Array.isArray(p.unsent) && p.unsent.length) {
+    try {
+      const known = {}; rows_('PunchAttempts').forEach(a => { if (a.attemptId) known[a.attemptId] = 1; });
+      p.unsent.slice(0, 5).forEach(u => {
+        const at = Number(u && u.at), id = String(u && u.attemptId || '').slice(0, 40);
+        if (!id || known[id] || !(at > Date.now() - ALERT_DAYS * 864e5 && at <= Date.now())) return;
+        appendObj_('PunchAttempts', { ts: iso_(new Date()), at, attemptId: id, empId: emp.id, outcome: 'NO_ANSWER', type: String(u.type || '').slice(0, 3),
+          error: String(u.error || 'No answer from the server').slice(0, 300), ua: String(p.ua || '').slice(0, 180) });
+      });
+    } catch (e) { /* diagnostics only — never block a login */ }
+  }
   return { ok: true, id: emp.id, name: emp.name, branch: emp.branch, roaming: emp.roaming === 'Yes',
            next: open ? 'OUT' : 'IN', openSince: open ? open.time : null, openStore: open ? open.store : null,
-           lastPunch: last ? { type: last.type, time: last.time, epoch: Number(last.epoch), status: last.status, reason: last.reason, store: last.store } : null,
+           lastPunch: last ? { punchId: last.punchId, type: last.type, time: last.time, epoch: Number(last.epoch), status: last.status, reason: last.reason, store: last.store } : null,
            shortShiftMin: SHORT_SHIFT_MIN,
            missedPunch: missedPunch_(emp.id), hasFace: !!emp.faceDescriptor,
+           alerts: p.alerts ? alerts_(emp.id) : undefined,
            challenge: issueChallenge_(emp.id, 'punch') };
 }
 
+// Every punch try is logged with how it ended, so "I punched but it's not there" can be traced: a refused punch used
+// to leave no record anywhere (the phone showed "Not saved" and that was it).
 function punch_(p) {
+  let r;
+  try { r = punchCore_(p); }
+  catch (err) { logAttempt_(p, 'NOT_SAVED', null, err); throw err; }
+  logAttempt_(p, r.duplicate ? 'DUPLICATE' : 'SAVED', r);
+  return r;
+}
+function logAttempt_(p, outcome, r, err) {
+  try {
+    appendObj_('PunchAttempts', { ts: iso_(new Date()), at: Date.now(), attemptId: String(p.attemptId || '').slice(0, 40), empId: normId_(p.id), outcome,
+      type: r ? r.type : '', punchId: r ? r.punchId || '' : '', status: r ? r.status : '', error: err ? String(err && err.message || err).slice(0, 300) : '', ua: String(p.ua || '').slice(0, 180) });
+  } catch (e) { /* the log must never change the punch's own outcome */ }
+}
+function normId_(id) {
+  id = String(id || '').trim().toUpperCase();
+  return /^\d+$/.test(id) ? 'WAFF-' + (id.length < 3 ? ('000' + id).slice(-3) : id) : id;
+}
+
+function punchCore_(p) {
   const emp = checkPin_(p.id, p.pin);
   if (!p.selfie || String(p.selfie).indexOf('data:image/jpeg;base64,') !== 0) throw new Error('A selfie is required');
   const ch = consumeChallenge_(p.nonce, emp.id, 'punch');
@@ -162,7 +207,7 @@ function punch_(p) {
     const cfg = config_();
     const last = lastPunch_(emp.id);
     if (last && now - Number(last.epoch) < DUP_PUNCH_MIN * 60000) {
-      return { ok: true, duplicate: true, type: last.type, time: last.time, status: last.status, store: last.store, distanceM: last.distanceM };
+      return { ok: true, duplicate: true, punchId: last.punchId, type: last.type, time: last.time, status: last.status, store: last.store, distanceM: last.distanceM };
     }
     const open = openShift_(emp.id, now);
     type = open ? 'OUT' : 'IN';
@@ -224,7 +269,7 @@ function punch_(p) {
       acc === null ? '' : Math.round(acc), best ? best.s.code : (allowed[0] ? allowed[0].code : emp.branch), best ? Math.round(best.d) : '',
       status, reason, '', open ? open.punchId : '', String(p.ua || '').slice(0, 180), '', '', '', live.summary, selfieHash]);
     rowNum = sh.getLastRow();
-    result = { ok: true, type, time: iso_(when), status, reason, store: best ? best.s.name : '', distanceM: best ? Math.round(best.d) : null };
+    result = { ok: true, punchId, type, time: iso_(when), status, reason, store: best ? best.s.name : '', distanceM: best ? Math.round(best.d) : null };
   } finally { lock.releaseLock(); }
   let selfieId = '';
   try {
@@ -274,8 +319,7 @@ function punch_(p) {
 }
 
 function checkPin_(id, pin) {
-  id = String(id || '').trim().toUpperCase();
-  if (/^\d+$/.test(id)) id = 'WAFF-' + (id.length < 3 ? ('000' + id).slice(-3) : id);
+  id = normId_(id);
   const cache = CacheService.getScriptCache();
   const fails = Number(cache.get('fail_' + id) || 0);
   if (fails >= PIN_MAX_FAILS) throw new Error('Too many wrong PINs. Try again in 15 minutes or ask your manager.');
@@ -311,9 +355,13 @@ function missedPunch_(empId) {
   const mine = rows_('Punches').filter(r => r.empId === empId && r.status !== 'REJECTED').sort((a, b) => Number(a.epoch) - Number(b.epoch));
   const pendingIds = {};
   rows_('Requests').filter(r => r.empId === empId && r.kind === 'MISSED_PUNCHOUT' && r.status === 'PENDING').forEach(r => { pendingIds[JSON.parse(r.data || '{}').punchId] = true; });
-  const missed = []; let open = null;
-  mine.forEach(r => { if (r.type === 'IN') { if (open) missed.push(open); open = r; } else open = null; });
-  if (open && Date.now() >= nextCutoff_(Number(open.epoch))) missed.push(open);
+  const missed = [], now = Date.now(); let open = null;
+  // Before WORKDAY_FROM: strict IN/OUT pairing, as those months were paid.
+  mine.filter(r => workDay_(r.epoch) < WORKDAY_FROM).forEach(r => { if (r.type === 'IN') { if (open) missed.push(open); open = r; } else open = null; });
+  if (open && now >= nextCutoff_(Number(open.epoch))) missed.push(open);
+  // Since then: one shift per work day — only a day with no OUT after its last IN (and not a stray retry tap) is missing one.
+  const groups = workDayGroups_(mine.filter(r => workDay_(r.epoch) >= WORKDAY_FROM));
+  Object.keys(groups).sort().forEach(wd => { const c = dayCheck_(wd, groups[wd], now); if (c.missingOut) missed.push(c.missingOut); });
   const unresolved = missed.filter(m => !pendingIds[m.punchId]);
   if (!unresolved.length) return null;
   const next = unresolved[0];
@@ -322,6 +370,124 @@ function missedPunch_(empId) {
 function lastPunch_(empId) {
   const mine = rows_('Punches').filter(r => r.empId === empId).sort((a, b) => Number(a.epoch) - Number(b.epoch));
   return mine[mine.length - 1] || null;
+}
+
+/* ---------- work days, open issues and login reminders ---------- */
+function workDay_(ep) { return Utilities.formatDate(new Date(Number(ep) - 4 * 3600000), TZ, 'yyyy-MM-dd'); }
+function workDayEnd_(wd) { return new Date(addDays_(wd, 1) + 'T04:00:00+05:30').getTime(); }
+function workDayGroups_(sorted) { const g = {}; sorted.forEach(r => { const wd = workDay_(r.epoch); (g[wd] = g[wd] || []).push(r); }); return g; }
+// One work day's punches (sorted, not rejected) → what is still open about it. Mirrors dayShift_ in admin.html / me.html.
+function dayCheck_(wd, ps, now) {
+  const r = { missingOut: null, onShift: null, outNoIn: [], stray: [] };
+  const i0 = ps.findIndex(p => p.type === 'IN');
+  ps.slice(0, i0 < 0 ? ps.length : i0).forEach(p => {
+    if (i0 >= 0 && Number(ps[i0].epoch) - Number(p.epoch) <= STRAY_MIN * 60000) r.stray.push(p); else r.outNoIn.push(p);
+  });
+  if (i0 < 0) return r;
+  let j = -1; for (let k = ps.length - 1; k > i0; k--) if (ps[k].type === 'OUT') { j = k; break; }
+  const over = now >= workDayEnd_(wd);
+  if (j < 0) { if (over) r.missingOut = ps[i0]; else r.onShift = ps[i0]; ps.slice(i0 + 1).forEach(p => r.stray.push(p)); return r; }
+  const tail = ps.slice(j + 1);   // INs after the day's last OUT
+  if (tail.length) {
+    if (!over) r.onShift = Number(tail[0].epoch) - Number(ps[j].epoch) <= STRAY_MIN * 60000 ? ps[i0] : tail[0];
+    else if (Number(tail[0].epoch) - Number(ps[j].epoch) <= STRAY_MIN * 60000) tail.forEach(p => r.stray.push(p));
+    else { r.missingOut = tail[0]; tail.slice(1).forEach(p => r.stray.push(p)); }
+  }
+  return r;
+}
+// Punches the system itself set aside (a correction replaced them, or a duplicate clean-up) — not HR turning them down.
+function systemNote_(n) { return /Superseded by|Duplicate of a punch|Retry flip/.test(String(n || '')); }
+function whyRejected_(r) {
+  const n = String(r.reviewNote || '');
+  if (/Superseded by/.test(n)) return 'Replaced by your approved correction';
+  if (/Duplicate of a punch|Retry flip/.test(n)) return 'Removed — it was a duplicate tap';
+  return 'Not accepted by HR' + (n ? ': ' + n.slice(0, 160) : r.reason ? ' (' + String(r.reason).slice(0, 120) + ')' : '');
+}
+const REQ_LABEL_ = { CORRECTION: 'attendance correction', MISSED_PUNCHOUT: 'missed punch-out', FACE_RESET: 'face photo reset', PROFILE: 'details change', PETTY_CASH: 'petty cash' };
+// What a staff member should know about at login: tries that did not save, punches waiting on (or turned down by) HR,
+// days with a missing IN/OUT, and requests. Shown on the punch page and in My BWC. Never blocks anything.
+function alerts_(empId) {
+  const now = Date.now(), since = now - ALERT_DAYS * 864e5, out = [];
+  const when = ep => Utilities.formatDate(new Date(Number(ep)), TZ, 'dd MMM, HH:mm'), wdOf = ep => workDay_(ep);
+  const mine = rows_('Punches').filter(r => r.empId === empId).sort((a, b) => Number(a.epoch) - Number(b.epoch));
+  const reqs = rows_('Requests').filter(r => r.empId === empId);
+  // Days the employee has already sent a correction for — no need to nag about them.
+  const fixing = {}; reqs.forEach(q => { if (q.kind === 'CORRECTION' && q.status !== 'REJECTED') { const d = JSON.parse(q.data || '{}'); fixing[d.date] = 1; if (d.forgotIn) fixing[d.forgotIn] = 1; } });
+  // 1. Tries that did not save and were not redone (no punch saved in the 30 min after). A wrong PIN or the
+  //    "your IN is already saved" refusal is not a lost punch.
+  const tries = rows_('PunchAttempts').filter(a => a.empId === empId && (a.outcome === 'NOT_SAVED' || a.outcome === 'NO_ANSWER') && Number(a.at) >= since &&
+      !/PIN|not found or not active|already saved/.test(String(a.error)) &&
+      !mine.some(r => Number(r.epoch) >= Number(a.at) - 3 * 60000 && Number(r.epoch) <= Number(a.at) + STRAY_MIN * 60000))
+    .sort((a, b) => Number(a.at) - Number(b.at));
+  let lastAt = -Infinity;
+  tries.forEach(a => {
+    if (Number(a.at) - lastAt <= STRAY_MIN * 60000) return;   // retries a few minutes apart are one lost punch
+    lastAt = Number(a.at);
+    const err = String(a.error || '').replace(/^LOCK_BUSY:\s*/, '').split(' · ')[0].slice(0, 110);
+    out.push({ level: 'bad', kind: 'NOT_SAVED', date: wdOf(a.at), text: 'Your punch on ' + when(a.at) + ' was NOT saved' + (err ? ' (' + err + ')' : '') + '. If you were working then, report the time.' });
+  });
+  // 2. Saved, waiting for HR. Called out harder once it has waited more than REVIEW_OVERDUE_H.
+  const fl = mine.filter(r => r.status === 'FLAGGED' && Number(r.epoch) >= now - 45 * 864e5);
+  if (fl.length) {
+    const age = (now - Number(fl[0].epoch)) / 3600000, late = age > REVIEW_OVERDUE_H;
+    out.push({ level: late ? 'bad' : 'wait', kind: 'WAITING', date: wdOf(fl[0].epoch), overdue: late,
+      text: (fl.length > 1 ? fl.length + ' punches are' : 'Your ' + fl[0].type + ' on ' + when(fl[0].epoch) + ' is') + ' saved but waiting for HR approval' +
+        (fl.length > 1 ? ' (oldest: ' + fl[0].type + ' ' + when(fl[0].epoch) + ')' : '') + ' — not counted in your hours yet.' +
+        (late ? ' Waiting more than ' + Math.floor(age / 24) + ' days — please remind your manager or Sarah.' : '') });
+  }
+  // 3. Turned down by HR in the last 7 days.
+  mine.filter(r => r.status === 'REJECTED' && !systemNote_(r.reviewNote) && Date.parse(r.reviewedAt) >= now - 7 * 864e5 && !fixing[workDay_(r.epoch)]).forEach(r => {
+    out.push({ level: 'bad', kind: 'REJECTED', date: wdOf(r.epoch), text: 'HR did not accept your ' + r.type + ' on ' + when(r.epoch) + (r.reviewNote ? ': “' + String(r.reviewNote).slice(0, 120) + '”' : '') + '. If you were working, report the correct time.' });
+  });
+  // 4. Missing OUT (same rule as the punch page's "missed punch-out" card).
+  const mp = missedPunch_(empId);
+  if (mp) out.push({ level: 'bad', kind: 'MISSING_OUT', date: wdOf(Date.parse(mp.time)), text: 'Your IN on ' + when(Date.parse(mp.time)) + ' has no punch OUT' + (mp.count > 1 ? ' (and ' + (mp.count - 1) + ' more)' : '') + ' — report the time you left.' });
+  // 5. OUT without IN on a recent work day, unless a correction for that day is already in.
+  const recent = mine.filter(r => r.status !== 'REJECTED' && Number(r.epoch) >= since && workDay_(r.epoch) >= WORKDAY_FROM), groups = workDayGroups_(recent);
+  Object.keys(groups).sort().forEach(wd => dayCheck_(wd, groups[wd], now).outNoIn.forEach(p => {
+    if (fixing[wd] || fixing[p.punchId]) return;
+    out.push({ level: 'bad', kind: 'OUT_NO_IN', date: wd, text: 'Your OUT on ' + when(p.epoch) + ' has no punch IN — report the time you started.' });
+  }));
+  // 6. Requests: still waiting, or turned down in the last 7 days.
+  const pend = reqs.filter(q => q.status === 'PENDING');
+  if (pend.length) out.push({ level: 'info', kind: 'REQ_PENDING', text: pend.length + ' request' + (pend.length > 1 ? 's are' : ' is') + ' waiting for your manager (' + pend.map(q => REQ_LABEL_[q.kind] || q.kind.toLowerCase()).filter((x, i, a) => a.indexOf(x) === i).join(', ') + ').' });
+  reqs.filter(q => q.status === 'REJECTED' && Date.parse(q.decidedAt) >= now - 7 * 864e5).forEach(q => {
+    const d = JSON.parse(q.data || '{}');
+    out.push({ level: 'bad', kind: 'REQ_REJECTED', date: d.date || '', text: 'Your ' + (REQ_LABEL_[q.kind] || q.kind.toLowerCase()) + ' request' + (d.date ? ' for ' + Utilities.formatDate(new Date(d.date + 'T12:00:00+05:30'), TZ, 'dd MMM') : '') + ' was turned down' + (q.decisionNote ? ': “' + String(q.decisionNote).slice(0, 120) + '”' : '') + '.' });
+  });
+  const rank = { bad: 0, wait: 1, info: 2 };
+  return out.sort((a, b) => rank[a.level] - rank[b.level] || String(a.date || '').localeCompare(String(b.date || ''))).slice(0, 10);
+}
+
+// Admin: everything the system knows about one employee's work day — every punch whatever its status (and who changed
+// it), every punch try and how it ended, face-check failures, requests and audit entries. Answers "I punched but it
+// isn't there" without opening the sheets.
+function tracePunches_(p) {
+  auth_(p, true);
+  const empId = normId_(p.empId), wd = String(p.date || '');
+  if (!/^WAFF-\d{3,}$/.test(empId)) throw new Error('Enter a WAFF number');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(wd)) throw new Error('Pick a date');
+  const from = new Date(wd + 'T04:00:00+05:30').getTime() - 6 * 3600000, to = workDayEnd_(wd) + 2 * 3600000;
+  const inWin = ep => ep >= from && ep < to;
+  const emp = rows_('Employees').find(e => e.id === empId);
+  const punches = rows_('Punches').filter(r => r.empId === empId && inWin(Number(r.epoch))).sort((a, b) => Number(a.epoch) - Number(b.epoch))
+    .map(r => ({ punchId: r.punchId, type: r.type, time: r.time, epoch: Number(r.epoch), store: r.store, distanceM: r.distanceM, accuracyM: r.accuracyM, status: r.status, reason: r.reason,
+      liveness: r.liveness, selfieId: r.selfieId, device: r.device, reviewedBy: r.reviewedBy, reviewedAt: r.reviewedAt, reviewNote: r.reviewNote, workDay: workDay_(r.epoch) }));
+  const ids = punches.map(r => r.punchId);
+  const attempts = rows_('PunchAttempts').filter(a => a.empId === empId && inWin(Number(a.at))).sort((a, b) => Number(a.at) - Number(b.at))
+    .map(a => ({ at: Number(a.at), time: iso_(new Date(Number(a.at))), outcome: a.outcome, type: a.type, punchId: a.punchId, status: a.status, error: a.error, ua: a.ua }));
+  const face = rows_('FaceCheckFailures').filter(f => f.empId === empId && inWin(Date.parse(f.ts)))
+    .map(f => ({ ts: f.ts, kind: f.kind, message: f.message, store: f.store, cameraLabel: f.cameraLabel }));
+  const requests = rows_('Requests').filter(q => q.empId === empId).map(q => Object.assign({}, q, { d: JSON.parse(q.data || '{}') }))
+    .filter(q => q.d.date === wd || q.d.date === addDays_(wd, 1) || ids.indexOf(q.d.punchId) >= 0 || ids.indexOf(q.d.forgotIn) >= 0 || inWin(Date.parse(q.createdAt)))
+    .map(q => ({ requestId: q.requestId, kind: q.kind, status: q.status, createdAt: q.createdAt, decidedBy: q.decidedBy, decidedAt: q.decidedAt, decisionNote: q.decisionNote,
+      date: q.d.date || '', inT: q.d.inT || '', outT: q.d.outT || '', reason: q.d.reason || '' }));
+  const reqIds = requests.map(q => q.requestId);
+  const audit = rows_('Audit').filter(a => Date.parse(a.time) >= from && Date.parse(a.time) < from + 60 * 864e5 &&
+      (String(a.detail).indexOf(empId) >= 0 || ids.concat(reqIds).some(id => String(a.detail).indexOf(id) >= 0)))
+    .map(a => ({ time: a.time, user: a.user, action: a.action, detail: String(a.detail).slice(0, 400) }));
+  return { ok: true, empId, name: emp ? emp.name : '', date: wd, from: iso_(new Date(from)), to: iso_(new Date(to)),
+    logSince: (rows_('PunchAttempts')[0] || {}).ts || '', punches, attempts, face, requests, audit };
 }
 
 function saveSelfie_(dataUrl, emp, type, when) {
@@ -1244,7 +1410,9 @@ function portal_(p) {
     bankAcct: mask_(emp.bankAcct), ifsc: emp.ifsc, acctName: emp.acctName, pinSetAt: emp.pinSetAt, hasFace: !!emp.faceDescriptor };
   const hist = v9All.filter(r => rel[r.month]).map(r => ({ month: r.month, net: r.net, base: r.base, ot: r.ot, ded: r.ded, add: r.add, days: r.days, hrs: r.hrs, releasedAt: rel[r.month].releasedAt }));
   return { ok: true, month, months, paid, released: open, releasedAt: open ? rel[month].releasedAt : '', periodStart: pb.startDate, periodEnd: pb.endDate, calDays: payrollCalDays_(month), config: config_(), stores, profile: prof, history: hist,
-    punches: allP.filter(r => Number(r.epoch) >= start && Number(r.epoch) < end).map(r => ({ punchId: r.punchId, empId: r.empId, type: r.type, time: r.time, epoch: r.epoch, store: r.store, status: r.status, reason: r.reason })),
+    punches: allP.filter(r => Number(r.epoch) >= start && Number(r.epoch) < end).map(r => ({ punchId: r.punchId, empId: r.empId, type: r.type, time: r.time, epoch: r.epoch, store: r.store, status: r.status, reason: r.reason,
+      why: r.status === 'REJECTED' ? whyRejected_(r) : undefined })),
+    alerts: alerts_(emp.id),
     importedShifts: imp.filter(r => r.month === month),
     handoverIns: handoverIns_(everyP, allP, start, end),
     deductions: open ? rows_('Deductions').filter(r => r.empId === emp.id && r.month === month).map(r => ({ category: r.category, amount: r.amount, note: r.note, empId: r.empId })) : [],

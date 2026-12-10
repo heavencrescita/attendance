@@ -85,6 +85,11 @@ button:disabled{opacity:.4;cursor:default}
 .warnc .big{background:radial-gradient(circle at 35% 30%,#F0D49A,#B8904B 70%);box-shadow:0 14px 30px -8px rgba(184,144,75,.7),inset 0 2px 0 rgba(255,255,255,.45)}
 .result h2{margin:16px 0 6px;font-family:Fraunces,Georgia,serif;font-size:25px;font-weight:600;line-height:1.2}
 .okc #r-sub{color:var(--ok);font-weight:700}.warnc #r-sub{color:var(--warn);font-weight:700}
+.lastp{margin-top:10px;font-size:13.5px;color:var(--muted);line-height:1.45}.lastp b{color:var(--ink)}
+.attn h3{margin:0 0 2px;font-size:16px}.attn .ta{font-size:12.5px;color:var(--muted);margin-bottom:4px}
+.attn .it{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-top:1px solid var(--line);font-size:14px;line-height:1.4}.attn .it:first-of-type{border-top:0}
+.attn .it i{flex:none;width:8px;height:8px;border-radius:50%;margin-top:6px;background:var(--muted)}.attn .it.bad i{background:var(--bad)}.attn .it.wait i{background:var(--warn)}
+.attn .it .chg{flex:none;margin-left:auto;white-space:nowrap}
 .err{background:var(--badbg);color:var(--bad);border:1px solid rgba(236,140,145,.35);border-radius:14px;padding:11px 13px;margin-top:12px;font-size:14px;display:none}
 .hide{display:none!important}
 .foot{text-align:center;font-size:12px;color:var(--muted);margin-top:10px;line-height:1.5}
@@ -127,6 +132,8 @@ button:disabled{opacity:.4;cursor:default}
     <p class="hello" id="hello"></p>
     <div class="steps" aria-hidden="true"><span class="s1 on"><i>1</i>Location</span><span class="s2"><i>2</i>Face check</span><span class="s3"><i>3</i>Saved</span></div>
     <div class="state" id="state"></div>
+    <div class="lastp hide" id="lastp"></div>
+    <div class="card attn hide" id="attnCard"></div>
     <div class="shnote hide" id="shnote" onclick="document.getElementById('shiftCard').scrollIntoView({behavior:'smooth'})"></div>
     <div class="card hide" id="missedCard" style="border:2px solid var(--warn)">
       <b id="missedMsg" style="color:var(--warn)"></b>
@@ -631,7 +638,10 @@ async function login() {
   if (pin.length !== 4) return err('e-login', 'PIN must be 4 digits · PIN 4 இலக்கங்கள்');
   $('b-login').disabled = true;
   try {
-    const st = await api({ action: 'staffStatus', id, pin });
+    const unsent = unsentTries(wid(id));
+    const st = await api({ action: 'staffStatus', id, pin, alerts: true, ua: navigator.userAgent,
+      unsent: unsent.map(x => ({ attemptId: x.attemptId, at: x.at, type: x.type, error: x.error || 'The app closed or lost its connection before the answer came' })) });
+    if (unsent.length) markReported(st.id);
     S = { id: st.id, pin, name: st.name, next: st.next, ch: st.challenge, best: null, gpsError: '', missed: st.missedPunch || null, hasFace: !!st.hasFace,
           openSince: st.openSince, shortMin: st.shortShiftMin || 20, confirmShort: false, forgotIn: false, startT: '' };
     S.fails = 0; $('b-photo').classList.add('hide'); $('b-photo').disabled = false; $('b-photo').innerHTML = 'Still not working? Punch with a photo<small>புகைப்படத்துடன் பதிவு செய்யவும் — HR சரிபார்ப்பார்</small>';
@@ -650,6 +660,7 @@ async function login() {
         (S.missed.count > 1 ? ` (${S.missed.count} shifts are waiting on this.)` : '') + ` Report it and Sarah will add the OUT time.`;
       $('missedLink').classList.remove('hide'); $('missedForm').classList.add('hide'); $('m-out').value = ''; $('m-why').value = ''; err('e-missed');
     }
+    showLast(st.lastPunch); showAlerts(st.alerts || []);
     show('s-punch'); camRetries = 0; startGps(); startCam(); Live.load().catch(() => {}); Live.loadFaceId().catch(() => {});   // start downloading the face models early
     loadShifts();
   } catch (e) { err('e-login', e.message); }
@@ -864,7 +875,9 @@ function stampPhoto(c) {
 async function sendPunch(myGen, live, selfie, faceDescriptor) {
   $('b-punch').innerHTML = 'Saving… <small>சேமிக்கப்படுகிறது</small>';
   const best = S.best; const myId = S.id, myPin = S.pin, myNonce = S.ch.nonce, myNext = S.next, sentAt = Date.now(); stopDevices();
-  const punchBody = { action: 'punch', id: myId, pin: myPin, nonce: myNonce, liveness: live, selfie, faceDescriptor, confirmShort: !!S.confirmShort, forgotIn: !!S.forgotIn, startT: S.startT || '',
+  const attemptId = 'A' + sentAt.toString(36) + Math.random().toString(36).slice(2, 6);
+  saveTry(myId, { attemptId, at: sentAt, type: myNext, sending: true });   // if the app dies now, the next login reports it
+  const punchBody = { action: 'punch', attemptId, id: myId, pin: myPin, nonce: myNonce, liveness: live, selfie, faceDescriptor, confirmShort: !!S.confirmShort, forgotIn: !!S.forgotIn, startT: S.startT || '',
     lat: best ? best.lat : null, lng: best ? best.lng : null, acc: best ? best.accuracy : null, gpsError: S.gpsError, ua: navigator.userAgent };
   try {
     let r;
@@ -880,6 +893,7 @@ async function sendPunch(myGen, live, selfie, faceDescriptor) {
       if (myGen !== gen) return;
       r = await api(punchBody);
     }
+    saveTry(myId, { attemptId, at: sentAt, type: r.type, saved: true, time: r.time, status: r.status, punchId: r.punchId });
     if (myGen !== gen) return;   // result belongs to a session that's already been logged out of — don't show it
     showResult(r);
   } catch (e) {
@@ -893,25 +907,63 @@ async function sendPunch(myGen, live, selfie, faceDescriptor) {
         const lp = st.lastPunch;
         if (myGen !== gen) return;
         if (lp && lp.type === myNext && Math.abs(lp.epoch - sentAt) < 180000) {
-          return showResult({ type: lp.type, time: lp.time, status: lp.status, reason: lp.reason, store: '', distanceM: null });
+          saveTry(myId, { attemptId, at: sentAt, type: lp.type, saved: true, time: lp.time, status: lp.status, punchId: lp.punchId });
+          return showResult({ punchId: lp.punchId, type: lp.type, time: lp.time, status: lp.status, reason: lp.reason, store: '', distanceM: null });
         }
       } catch (e2) { /* could not check — fall through to the error */ }
       if (myGen !== gen) return;
     }
-    err('e-punch', 'Not saved: ' + e.message.replace(/^LOCK_BUSY:\s*/, '') + ' · பதிவு ஆகவில்லை');
+    saveTry(myId, { attemptId, at: sentAt, type: myNext, saved: false, error: String(e.message).slice(0, 200) });
+    try { navigator.vibrate && navigator.vibrate([250, 120, 250]); } catch (e2) {}
+    err('e-punch', '⚠ NOT SAVED — your punch was not recorded: ' + e.message.replace(/^LOCK_BUSY:\s*/, '') + ' · பதிவு ஆகவில்லை — மீண்டும் முயற்சிக்கவும்');
     $('b-photo').classList.add('hide');
     $('b-punch').innerHTML = 'Log in again<small>மீண்டும் உள்நுழையவும்</small>'; $('b-punch').disabled = false; $('b-punch').onclick = logout;
   }
 }
 
+// A receipt for every punch try, kept on this phone per WAFF ID: proof of a saved punch, and a record of a try that never
+// got an answer (connection dropped, app closed while saving). Those are sent to the server at the next login, where
+// they show in HR's Trace and in the employee's reminders.
+const TRY_KEY = 'bwc_tries';
+const wid = n => { n = String(n || ''); return 'WAFF-' + (n.length < 3 ? ('000' + n).slice(-3) : n); };
+function tries_() { try { return JSON.parse(localStorage.getItem(TRY_KEY) || '{}') || {}; } catch (e) { return {}; } }
+function saveTry(id, t) {
+  try { const all = tries_(), l = (all[id] || []).filter(x => x.attemptId !== t.attemptId); l.push(t); all[id] = l.slice(-6); localStorage.setItem(TRY_KEY, JSON.stringify(all)); } catch (e) {}
+}
+function unsentTries(id) { return (tries_()[id] || []).filter(x => !x.saved && !x.reported && Date.now() - x.at < 14 * 864e5); }
+function markReported(id) { try { const all = tries_(); (all[id] || []).forEach(x => { if (!x.saved) x.reported = true; }); localStorage.setItem(TRY_KEY, JSON.stringify(all)); } catch (e) {} }
+// Proof at login: the last punch the server has for you, and whether it counts yet.
+function showLast(lp) {
+  const el = $('lastp'); if (!lp) { el.classList.add('hide'); return; }
+  const st = lp.status === 'FLAGGED' ? 'saved, waiting for HR check' : lp.status === 'REJECTED' ? 'not accepted by HR' : 'saved';
+  el.innerHTML = `Your last punch: <b>${lp.type} ${fmtDay(lp.time)}, ${fmtTime(lp.time)}</b> — ${st}${lp.punchId ? ` <span style="opacity:.7">· Ref ${lp.punchId}</span>` : ''}`;
+  el.classList.remove('hide');
+}
+// Reminders at login (alerts_ in Code.gs) — never block punching. The missed punch-out has its own card above.
+function showAlerts(list) {
+  const A = list.filter(a => a.kind !== 'MISSING_OUT' || !S.missed), el = $('attnCard');
+  if (!A.length) { el.classList.add('hide'); el.innerHTML = ''; return; }
+  const btn = a => /^(NOT_SAVED|REJECTED|OUT_NO_IN|REQ_REJECTED)$/.test(a.kind) && a.date ? `<span class="chg" onclick="attnFix('${a.date}')">Fix →</span>`
+    : a.kind === 'REQ_PENDING' || a.kind === 'WAITING' ? `<a class="chg" href="me.html">See →</a>` : '';
+  // Two at most here, so the camera and the punch button stay near the top; the full list is in My BWC.
+  el.innerHTML = `<h3>Needs your attention</h3><div class="ta">கவனிக்க வேண்டியவை</div>` + A.slice(0, 2).map(a => `<div class="it ${a.level}"><i></i><div>${a.text.replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]))}</div>${btn(a)}</div>`).join('')
+    + (A.length > 2 ? `<div class="it"><i></i><div>${A.length - 2} more</div><a class="chg" href="me.html">See all in My BWC →</a></div>` : '');
+  el.classList.remove('hide');
+}
+function attnFix(date) {
+  $('wrongForm').classList.remove('hide'); $('wrongLink').classList.add('hide');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(date)) $('w-date').value = date;
+  $('wrongCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
 function showResult(r) {
   const ok = r.status === 'ACCEPTED';
   $('resbox').className = 'card result ' + (ok ? 'okc' : 'warnc');
-  $('r-icon').textContent = ok ? '✅' : '🕓';
+  $('r-icon').textContent = ok ? '✅' : '☑️';
   $('r-title').textContent = `${S.name || ''} · ${r.type === 'IN' ? 'Punch IN' : 'Punch OUT'} · ${fmtDay(r.time)}, ${fmtTime(r.time)}`;
-  $('r-sub').innerHTML = ok ? 'Recorded · பதிவு செய்யப்பட்டது' : 'Recorded, sent to your manager for review<br>மேலாளர் சரிபார்ப்புக்கு அனுப்பப்பட்டது';
+  $('r-sub').innerHTML = ok ? 'Saved · பதிவு செய்யப்பட்டது' : 'Saved — HR will check it before it counts. No need to punch again.<br>பதிவு செய்யப்பட்டது — மீண்டும் பதிவு செய்ய வேண்டாம்';
   $('r-detail').textContent = (r.duplicate ? 'Already recorded a moment ago. ' : '') + (r.store ? r.store + (r.distanceM != null ? ` · ${r.distanceM} m away` : '') : '') + (ok ? '' : (r.reason ? ' · ' + r.reason : ''))
-    + (r.forgotRequest ? ` · Your start time ${r.forgotRequest} was sent to Sarah — the shift counts once she approves it. · தொடங்கிய நேரம் Sarah-க்கு அனுப்பப்பட்டது` : '');
+    + (r.forgotRequest ? ` · Your start time ${r.forgotRequest} was sent to Sarah — the shift counts once she approves it. · தொடங்கிய நேரம் Sarah-க்கு அனுப்பப்பட்டது` : '')
+    + (r.punchId ? ` · Ref ${r.punchId}` : '');
   show('s-result');
   let n = 15; $('r-auto').textContent = `Closing in ${n}s`;
   autoTimer = setInterval(() => { n--; $('r-auto').textContent = `Closing in ${n}s`; if (n <= 0) logout(); }, 1000);

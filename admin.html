@@ -173,6 +173,8 @@ tbody tr:hover{background:rgba(255,255,255,.45)}
 #toast{border-radius:14px;box-shadow:0 14px 30px -10px rgba(0,0,0,.5)}
 }
 @media screen and (prefers-reduced-transparency:reduce){.card,.top,nav,.panel{-webkit-backdrop-filter:none;backdrop-filter:none;background:#F6F0E6}}
+.btn.trace{padding:2px 8px;font-size:11.5px;margin-left:4px;vertical-align:1px}
+.trace-t td:last-child{white-space:normal;word-break:break-word;min-width:220px}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 </head>
@@ -238,10 +240,69 @@ function applyPmHandoverCap_(D) {
     if (capMins < outMins) { s.hours = Math.max(0, s.hours - (outMins - capMins) / 60); s.pmCapped = true; }
   }));
 }
-// Pair punches into shifts for one employee. Returns {shifts, issues}.
+// Since WORKDAY_FROM a work day runs 04:00 → 04:00 IST (the self-service punch-out cutoff) and is ONE shift: the first
+// counted IN to the last counted OUT. Retry taps in between no longer split it. A gap between an OUT and the next IN
+// counts as work up to BREAK_FREE_MIN and is deducted whole when longer (an unpaid break). An OUT within STRAY_MIN
+// before the day's first IN, or a lone IN within STRAY_MIN after its last OUT, is a retry tap and is ignored.
+// Earlier work days keep strict IN/OUT pairing, so months already paid don't move. Mirrors dayCheck_ in Code.gs.
+const WORKDAY_FROM = '2026-12-01', BREAK_FREE_MIN = 30, STRAY_MIN = 30;
+function workDay_(epoch) { return new Date(Number(epoch) + 1.5 * 3600000).toISOString().slice(0, 10); }   // IST minus 4 h
+function workDayEnd_(wd) { return new Date(wd + 'T04:00:00+05:30').getTime() + 864e5; }
+// The day a punch belongs to: its work day (04:00 → 04:00) since WORKDAY_FROM, its calendar date before that.
+function dayOf_(p) { const wd = workDay_(p.epoch); return wd >= WORKDAY_FROM ? wd : String(p.time).slice(0, 10); }
+// Pair punches into shifts for one employee. Returns {shifts, issues, ignored}.
 function buildShifts(punches, now) {
   now = now || Date.now();
   const ps = punches.filter(p => COUNTED.includes(p.status)).sort((a, b) => Number(a.epoch) - Number(b.epoch));
+  const r = pairShifts_(ps.filter(p => workDay_(p.epoch) < WORKDAY_FROM), now);
+  r.ignored = [];
+  const days = {}; ps.filter(p => workDay_(p.epoch) >= WORKDAY_FROM).forEach(p => (days[workDay_(p.epoch)] = days[workDay_(p.epoch)] || []).push(p));
+  Object.keys(days).sort().forEach(wd => dayShift_(wd, days[wd], now, r));
+  return r;
+}
+function dayShift_(wd, ps, now, r) {
+  const ep = p => Number(p.epoch), stray = (p, why) => r.ignored.push({ punch: p, date: wd, why });
+  const i0 = ps.findIndex(p => p.type === 'IN');
+  ps.slice(0, i0 < 0 ? ps.length : i0).forEach(p => {
+    if (i0 >= 0 && ep(ps[i0]) - ep(p) <= STRAY_MIN * 60000) stray(p, 'extra tap just before the punch IN'); else r.issues.push({ kind: 'OUT without IN', punch: p });
+  });
+  if (i0 < 0) return;
+  let j = -1; for (let k = ps.length - 1; k > i0; k--) if (ps[k].type === 'OUT') { j = k; break; }
+  const over = now >= workDayEnd_(wd);
+  if (j < 0) {   // no OUT yet after the first IN
+    r.issues.push({ kind: over ? 'Missing OUT' : 'On shift now', punch: ps[i0] });
+    ps.slice(i0 + 1).forEach(p => stray(p, 'extra tap'));
+    return;
+  }
+  const tail = ps.slice(j + 1);   // INs after the day's last OUT
+  // Still today, and the IN came minutes after the OUT: a retry tap — they are still on shift since the first IN.
+  if (!over && tail.length && ep(tail[0]) - ep(ps[j]) <= STRAY_MIN * 60000) {
+    r.issues.push({ kind: 'On shift now', punch: ps[i0] });
+    ps.slice(i0 + 1).forEach(p => stray(p, 'extra tap'));
+    return;
+  }
+  const first = ps[i0], last = ps[j], breaks = []; let inside = true, outAt = 0, brk = 0;
+  for (let k = i0 + 1; k <= j; k++) {
+    const p = ps[k];
+    if (p.type === 'OUT') { if (inside) { inside = false; outAt = ep(p); } }
+    else if (!inside) {
+      inside = true;
+      const g = ep(p) - outAt;
+      if (g > BREAK_FREE_MIN * 60000) { brk += g; breaks.push({ from: new Date(outAt + 19800000).toISOString().slice(11, 16), to: istParts(p.time).time, min: Math.round(g / 60000) }); }
+    }
+  }
+  const i = istParts(first.time), o = istParts(last.time);
+  r.shifts.push({ date: wd, day: Number(wd.slice(8, 10)), in: i.time, out: o.time + (o.date !== wd ? ' +1' : ''),
+    hours: Math.max(0, capOutEpoch_(o.date, o.time, ep(last)) - graceAdjustEpoch_(ep(first), i.time) - brk) / 3600000,
+    store: first.store, inPunch: first, outPunch: last, breaks, breakMin: Math.round(brk / 60000), taps: j - i0 + 1, workDay: true });
+  if ((ep(last) - ep(first)) / 3600000 > LONG_SHIFT_H) r.issues.push({ kind: 'Very long shift — check', punch: first, counted: true });
+  if (!tail.length) return;
+  if (!over) r.issues.push({ kind: 'On shift now', punch: tail[0] });
+  else if (ep(tail[0]) - ep(last) <= STRAY_MIN * 60000) tail.forEach(p => stray(p, 'extra tap just after the punch OUT'));
+  else { r.issues.push({ kind: 'Missing OUT', punch: tail[0] }); tail.slice(1).forEach(p => stray(p, 'extra tap')); }
+}
+// Strict IN/OUT pairing (work days before WORKDAY_FROM).
+function pairShifts_(ps, now) {
   const shifts = [], issues = []; let open = null;
   for (const p of ps) {
     if (p.type === 'IN') {
@@ -343,7 +404,7 @@ function branchSplit(shifts) {
   if (!tot) return null;
   return Object.keys(by).map(b => ({ branch: b, hrs: by[b], frac: by[b] / tot })).sort((a, b) => b.frac - a.frac);
 }
-if (typeof module !== 'undefined') module.exports = { buildShifts, importedShifts, calcPay, daysInMonth, branchSplit, graceAdjustEpoch_, periodRange, periodOf, capOutEpoch_, weekOffDaysFromPlanner };
+if (typeof module !== 'undefined') module.exports = { buildShifts, workDay_, importedShifts, calcPay, daysInMonth, branchSplit, graceAdjustEpoch_, periodRange, periodOf, capOutEpoch_, weekOffDaysFromPlanner };
 
 // BWC live-capture checks (shared by the staff punch page and the manager store-capture page)
 //  • Live camera only — there is no file picker anywhere, so gallery / downloaded images cannot be used.
@@ -883,6 +944,9 @@ function actionItems() {
   if (noStore.length) a.push({ t: `${noStore.length} store(s) have no location yet — every punch there is flagged until it's set`, d: noStore.map(s => s.name).join(', '), go: (D.role === 'admin' || D.role === 'hr') ? 'stores' : '' });
   const noPin = act.filter(e => !e.hasPin); if (noPin.length) a.push({ t: `${noPin.length} active employee(s) have no PIN and can't punch`, d: noPin.map(e => e.name).join(', '), go: 'emps' });
   if (D.flagged.length) a.push({ t: `${D.flagged.length} flagged punch(es) to review`, go: 'flags' });
+  // Staff see a reminder at login once a punch has waited this long (REVIEW_OVERDUE_H in Code.gs) — make it visible here too.
+  const late = D.flagged.filter(p => Date.now() - Number(p.epoch) > 48 * 3600000);
+  if (late.length) a.push({ t: `${late.length} punch(es) have waited more than 2 days for review — staff are being reminded`, d: [...new Set(late.map(p => (D.emp[p.empId] || {}).name || p.empId))].join(', '), go: 'flags' });
   const mo = D.issues.filter(i => i.kind === 'Missing OUT').length; if (mo) a.push({ t: `${mo} shift(s) missing a punch-out`, go: 'flags' });
   if (D.unmatched.length) a.push({ t: `${D.unmatched.length} attendance rows have no WAFF ID — not paid`, d: [...new Set(D.unmatched.map(u => u.name))].join(', ') });
   if (D.notInV9.length) a.push({ t: `${D.notInV9.length} employee(s) worked but are missing from the V9 payroll`, d: D.notInV9.map(x => x.e.name).join(', '), go: 'pay' });
@@ -1044,11 +1108,52 @@ function showIssueDetail(empId, punchId) {
   const i = D.issues.find(x => x.emp.id === empId && x.punch.punchId === punchId);
   if (!e || !i) return;
   openDrawer(`<div class="row"><h2 style="margin:0">${esc(e.name)}</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
-    <p class="muted" style="margin-top:4px">${empId} · ${esc(branchName(i.punch.store || e.branch))}</p>
+    <p class="muted" style="margin-top:4px">${empId} · ${esc(branchName(i.punch.store || e.branch))} <button class="btn trace" onclick="traceDay('${empId}','${dayOf_(i.punch)}')">Trace this day</button></p>
     <div class="note" style="margin-top:10px"><span class="tag ${i.counted ? 't-warn' : 't-bad'}">${esc(i.kind)}</span><div style="margin-top:6px">${i.punch.type} punch · ${fmtDT_(i.punch.time)}</div></div>
     <div class="selfie" id="sf_detail" style="margin-top:12px" onclick="thumb('detail','${i.punch.selfieId || ''}')">${i.punch.selfieId ? 'Tap to load selfie' : 'No selfie'}</div>
     ${i.punch.reviewedBy ? `<p class="muted" style="margin-top:8px">Already reviewed by ${esc(i.punch.reviewedBy)}${i.punch.reviewNote ? ': “' + esc(i.punch.reviewNote) + '”' : ''}</p>` : ''}
     ${!i.counted ? `<button class="btn t" style="margin-top:12px" onclick="closeDrawer();manualDialog('${empId}','${i.punch.type === 'IN' ? 'OUT' : 'IN'}','${i.punch.time}')">Add ${i.punch.type === 'IN' ? 'OUT' : 'IN'}</button>` : ''}`);
+}
+// Everything recorded for one person's work day: every punch (whatever its status, and who changed it), every punch
+// try and how it ended, face-check failures, requests and audit entries — for "I punched but it isn't there".
+async function traceDay(empId, day) {
+  const e = ST.D.emp[empId];
+  openDrawer(`<div class="row"><h2 style="margin:0">Trace${e ? ' · ' + esc(e.name) : ''}</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
+    <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap"><input id="tr-id" value="${esc(empId)}" placeholder="WAFF-047" style="width:130px"><input id="tr-day" type="date" value="${esc(day)}" style="width:auto">
+      <button class="btn t" onclick="traceDay(document.getElementById('tr-id').value,document.getElementById('tr-day').value)">Look up</button></div>
+    <div id="trace" style="margin-top:12px"><p class="muted">Loading…</p></div>`);
+  try { const r = await api({ action: 'tracePunches', empId, date: day }); document.getElementById('trace').innerHTML = traceHtml(r); }
+  catch (err) { document.getElementById('trace').innerHTML = `<p class="muted">${esc(err.message)}</p>`; }
+}
+function traceHtml(r) {
+  const hm = iso => String(iso || '').slice(5, 16).replace('T', ' ');
+  const tag = (cls, t) => `<span class="tag ${cls}">${esc(t)}</span>`;
+  const stCls = s => s === 'ACCEPTED' || s === 'APPROVED' || s === 'MANUAL' ? 't-ok' : s === 'FLAGGED' ? 't-warn' : 't-bad';
+  const saved = r.punches;
+  const lost = r.attempts.filter(a => (a.outcome === 'NOT_SAVED' || a.outcome === 'NO_ANSWER') && !saved.some(p => p.epoch >= a.at - 180000 && p.epoch <= a.at + 1800000));
+  const b = buildShifts(saved, Date.now()), day = b.shifts.filter(s => s.date === r.date), ign = (b.ignored || []).filter(i => i.date === r.date);
+  const v = [];
+  day.forEach(s => v.push(`Counted: <b>${s.in} → ${s.out}</b>, ${s.hours.toFixed(2)} h${s.breakMin ? ` (${s.breakMin} min break not paid: ${esc(s.breaks.map(k => k.from + '–' + k.to).join(', '))})` : ''}${s.taps > 2 ? ` · ${s.taps} punches in between, one shift` : ''}`));
+  if (!day.length) v.push('<b>Nothing counted for this day.</b>');
+  b.issues.filter(i => dayOf_(i.punch) === r.date).forEach(i => v.push(`${tag(i.kind === 'On shift now' ? 't-ok' : 't-bad', i.kind)} ${i.punch.type} ${hm(i.punch.time)}`));
+  if (ign.length) v.push(`${ign.length} extra tap(s) ignored: ${ign.map(i => i.punch.type + ' ' + i.punch.time.slice(11, 16)).join(', ')}`);
+  const fl = saved.filter(p => p.status === 'FLAGGED'); if (fl.length) v.push(`${tag('t-warn', fl.length + ' waiting for review')} not counted until approved`);
+  const rj = saved.filter(p => p.status === 'REJECTED'); if (rj.length) v.push(`${tag('t-bad', rj.length + ' rejected')} not counted: ${rj.map(p => p.type + ' ' + p.time.slice(11, 16)).join(', ')}`);
+  if (lost.length) v.push(`${tag('t-bad', lost.length + ' tr' + (lost.length > 1 ? 'ies' : 'y') + ' NOT saved')} and no punch saved in the 30 min after — the employee really did try`);
+  if (!saved.length && !r.attempts.length) v.push(`No punch and no punch try recorded${!r.logSince || r.logSince.slice(0, 10) > r.date ? ` — note: punch tries are only logged since ${r.logSince ? hm(r.logSince) : 'the v40 update'}` : ''}.`);
+  const ev = [];
+  r.attempts.forEach(a => ev.push({ t: a.time, k: tag(a.outcome === 'SAVED' ? 't-ok' : a.outcome === 'DUPLICATE' ? 't-mute' : 't-bad', a.outcome === 'NO_ANSWER' ? 'No answer' : a.outcome === 'NOT_SAVED' ? 'Not saved' : a.outcome === 'DUPLICATE' ? 'Repeat' : 'Saved'),
+    x: `Punch try${a.type ? ' · ' + a.type : ''}${a.punchId ? ' → ' + esc(a.punchId) : ''}${a.error ? ' · ' + esc(a.error) : ''}${a.outcome === 'NO_ANSWER' ? ' <span class="muted">(reported by the phone at the next login)</span>' : ''}` }));
+  saved.forEach(p => ev.push({ t: p.time, k: tag(stCls(p.status), p.type + ' · ' + p.status),
+    x: `${esc(branchName(p.store))}${p.distanceM !== '' && p.distanceM != null ? ' · ' + p.distanceM + ' m' : ''}${p.accuracyM !== '' && p.accuracyM != null ? ' · ±' + p.accuracyM + ' m GPS' : ''}${p.reason ? ' · ' + esc(p.reason) : ''}${p.reviewedBy ? `<br><span class="muted">${p.status === 'REJECTED' ? 'Rejected' : 'Reviewed'} by ${esc(p.reviewedBy)} ${hm(p.reviewedAt)}${p.reviewNote ? ': “' + esc(p.reviewNote) + '”' : ''}</span>` : ''} ${p.selfieId ? selfieBtn(Object.assign({ empId: r.empId }, p)) : ''} <span class="muted">${esc(p.punchId)}</span>` }));
+  r.face.forEach(f => ev.push({ t: f.ts, k: tag('t-warn', 'Face check'), x: `${esc(f.kind)}${f.message ? ' · ' + esc(f.message) : ''}` }));
+  r.requests.forEach(q => ev.push({ t: q.createdAt, k: tag(q.status === 'APPROVED' ? 't-ok' : q.status === 'PENDING' ? 't-warn' : 't-bad', q.kind + ' · ' + q.status),
+    x: `${q.date ? q.date + ' ' : ''}${q.inT || ''}${q.outT ? '–' + q.outT : ''}${q.reason ? ' · “' + esc(q.reason) + '”' : ''}${q.decidedBy ? `<br><span class="muted">${esc(q.decidedBy)} ${hm(q.decidedAt)}${q.decisionNote ? ': “' + esc(q.decisionNote) + '”' : ''}</span>` : ''}` }));
+  r.audit.forEach(a => ev.push({ t: a.time, k: tag('t-mute', a.action), x: `<span class="muted">${esc(a.user)}: ${esc(a.detail)}</span>` }));
+  ev.sort((x, y) => String(x.t).localeCompare(String(y.t)));
+  return `<div class="note">${v.map(x => `<div style="margin:3px 0">${x}</div>`).join('')}</div>
+    <p class="muted" style="margin:10px 0 4px;font-size:12.5px">${hm(r.from)} → ${hm(r.to)} · the work day runs 04:00 → 04:00</p>
+    <div class="scroll"><table class="trace-t"><tbody>${ev.map(e => `<tr><td class="num" style="white-space:nowrap">${hm(e.t)}</td><td style="white-space:nowrap">${e.k}</td><td>${e.x}</td></tr>`).join('') || '<tr><td class="muted">Nothing recorded in this window.</td></tr>'}</tbody></table></div>`;
 }
 function showStaffDay(branch, date) {
   const list = (ST._shifts || []).filter(s => (branch === 'ALL' || (s.store || s.emp.branch) === branch) && s.date === date).sort((a, b) => a.in.localeCompare(b.in));
@@ -1096,23 +1201,24 @@ function todayView() {
 /* ---------------- DAILY ---------------- */
 function daily() {
   const D = ST.D, b = ST.branch, day = ST.day;
-  const pending = D.punches.filter(p => p.status === 'FLAGGED' && p.time.slice(0, 10) === day);
+  const pending = D.punches.filter(p => p.status === 'FLAGGED' && dayOf_(p) === day);
   // A store's list also shows anyone who punched there that day (relief staff, managers), not just its home staff.
-  const here = e => b === 'ALL' || e.branch === b || D.punches.some(p => p.empId === e.id && p.store === b && p.time.slice(0, 10) === day && p.status !== 'REJECTED');
+  const here = e => b === 'ALL' || e.branch === b || D.punches.some(p => p.empId === e.id && p.store === b && dayOf_(p) === day && p.status !== 'REJECTED');
   const list = D.employees.filter(e => (e.status === 'Active' || D.byEmp[e.id].shifts.length) && here(e));
-  const rows = list.map(e => ({ e, s: D.byEmp[e.id].shifts.filter(x => x.date === day).concat(D.byEmp[e.id].inMonth.filter(x => x.imported && x.date === day)), open: D.byEmp[e.id].issues.filter(i => i.punch.time.slice(0, 10) === day),
-    flag: pending.filter(p => p.empId === e.id) }));
+  const rows = list.map(e => ({ e, s: D.byEmp[e.id].shifts.filter(x => x.date === day).concat(D.byEmp[e.id].inMonth.filter(x => x.imported && x.date === day)), open: D.byEmp[e.id].issues.filter(i => dayOf_(i.punch) === day),
+    flag: pending.filter(p => p.empId === e.id), extra: (D.byEmp[e.id].ignored || []).filter(i => i.date === day) }));
   $('#main').innerHTML = `<div class="card">
     <div class="row" style="margin-bottom:12px"><h2 style="margin:0">Daily attendance</h2><div class="sp"></div>
       <input type="date" style="width:auto" value="${day}" min="${D.periodStart || periodRange(D.month).startDate}" max="${D.periodEnd || periodRange(D.month).endDate}" onchange="ST.day=this.value;render()">
       <div style="width:200px">${branchSelect(b, "ST.branch=this.value;render()")}</div></div>
-    <p class="muted">${rows.filter(r => r.s.length || r.open.length || r.flag.length).length} punched · ${pending.length} punch(es) awaiting review that day are not counted in hours yet. Tap a selfie to load it.</p>
+    <p class="muted">${rows.filter(r => r.s.length || r.open.length || r.flag.length).length} punched · ${pending.length} punch(es) awaiting review that day are not counted in hours yet. Tap a selfie to load it.${day >= WORKDAY_FROM ? ' A day runs 04:00 → 04:00: first IN to last OUT, breaks over 30 min not paid, extra taps ignored. Tap <b>Trace</b> to see every punch and try.' : ''}</p>
     <div class="scroll"><table><thead><tr><th>Employee</th><th>Store</th><th>IN</th><th>OUT</th><th class="num">Hours</th><th>Status</th><th>Selfie IN</th><th>Selfie OUT</th></tr></thead><tbody>
-    ${rows.sort((x, y) => (y.s.length + y.open.length + y.flag.length) - (x.s.length + x.open.length + x.flag.length) || x.e.branch.localeCompare(y.e.branch)).map(({ e, s, open, flag }) => {
-      const name = `<td><b>${esc(e.name)}</b> <span class="muted">${e.id}</span></td>`;
+    ${rows.sort((x, y) => (y.s.length + y.open.length + y.flag.length) - (x.s.length + x.open.length + x.flag.length) || x.e.branch.localeCompare(y.e.branch)).map(({ e, s, open, flag, extra }) => {
+      const name = `<td><b>${esc(e.name)}</b> <span class="muted">${e.id}</span> <button class="btn trace" onclick="traceDay('${e.id}','${day}')">Trace</button></td>`;
+      const ex = extra.map(i => `<tr class="muted">${name}<td>${esc(branchName(i.punch.store))}</td><td>${i.punch.type === 'IN' ? i.punch.time.slice(11, 16) : '—'}</td><td>${i.punch.type === 'OUT' ? i.punch.time.slice(11, 16) : '—'}</td><td class="num">—</td><td><span class="tag t-mute" title="${esc(i.why)}">Extra tap · ignored</span></td><td>${i.punch.type === 'IN' ? selfieBtn(i.punch) : ''}</td><td>${i.punch.type === 'OUT' ? selfieBtn(i.punch) : ''}</td></tr>`).join('');
       const fl = flag.map(p => `<tr class="click" onclick="if(event.target.tagName!=='BUTTON')go('flags')">${name}<td>${esc(branchName(p.store))}</td><td>${p.type === 'IN' ? p.time.slice(11, 16) : '—'}</td><td>${p.type === 'OUT' ? p.time.slice(11, 16) : '—'}</td><td class="num muted">—</td><td><span class="tag t-warn" title="${esc(p.reason)}">Awaiting review</span></td><td>${p.type === 'IN' ? selfieBtn(p) : ''}</td><td>${p.type === 'OUT' ? selfieBtn(p) : ''}</td></tr>`).join('');
-      if (s.length || open.length) return s.map(x => `<tr>${name}<td>${esc(branchName(x.store))}</td><td>${x.in}</td><td>${x.out}</td><td class="num">${x.hours.toFixed(2)}</td><td>${x.hours < D.config.halfDayHrs ? '<span class="tag t-warn">Half day</span>' : '<span class="tag t-ok">Present</span>'} ${x.imported ? '<span class="tag t-mute">from V9</span>' : [x.inPunch, x.outPunch].some(p => p.status === 'MANUAL') ? '<span class="tag t-mute">manual</span>' : ''}</td><td>${selfieBtn(x.inPunch)}</td><td>${selfieBtn(x.outPunch)}</td></tr>`).join('') + open.map(i => `<tr class="click" onclick="if(event.target.tagName!=='BUTTON')showIssueDetail('${e.id}','${i.punch.punchId}')">${name}<td>${esc(branchName(i.punch.store))}</td><td>${i.punch.type === 'IN' ? i.punch.time.slice(11, 16) : '—'}</td><td>${i.punch.type === 'OUT' ? i.punch.time.slice(11, 16) : '—'}</td><td class="num muted">—</td><td><span class="tag ${i.kind === 'On shift now' ? 't-ok' : 't-bad'}">${i.kind}</span></td><td>${selfieBtn(i.punch)}</td><td></td></tr>`).join('') + fl;
-      if (fl) return fl;
+      if (s.length || open.length) return s.map(x => `<tr>${name}<td>${esc(branchName(x.store))}</td><td>${x.in}</td><td>${x.out}</td><td class="num">${x.hours.toFixed(2)}</td><td>${x.hours < D.config.halfDayHrs ? '<span class="tag t-warn">Half day</span>' : '<span class="tag t-ok">Present</span>'} ${x.imported ? '<span class="tag t-mute">from V9</span>' : [x.inPunch, x.outPunch].some(p => p.status === 'MANUAL') ? '<span class="tag t-mute">manual</span>' : ''}${x.breakMin ? ` <span class="tag t-mute" title="${esc(x.breaks.map(k => k.from + '–' + k.to).join(', '))}">${x.breakMin} min break · unpaid</span>` : ''}${x.taps > 2 ? ` <span class="tag t-mute">${x.taps} punches</span>` : ''}</td><td>${selfieBtn(x.inPunch)}</td><td>${selfieBtn(x.outPunch)}</td></tr>`).join('') + open.map(i => `<tr class="click" onclick="if(event.target.tagName!=='BUTTON')showIssueDetail('${e.id}','${i.punch.punchId}')">${name}<td>${esc(branchName(i.punch.store))}</td><td>${i.punch.type === 'IN' ? i.punch.time.slice(11, 16) : '—'}</td><td>${i.punch.type === 'OUT' ? i.punch.time.slice(11, 16) : '—'}</td><td class="num muted">—</td><td><span class="tag ${i.kind === 'On shift now' ? 't-ok' : 't-bad'}">${i.kind}</span></td><td>${selfieBtn(i.punch)}</td><td></td></tr>`).join('') + fl + ex;
+      if (fl || ex) return fl + ex;
       return `<tr>${name}<td>${esc(branchName(e.branch))}</td><td class="muted">—</td><td class="muted">—</td><td class="num muted">—</td><td><span class="tag t-mute">No punch</span></td><td></td><td></td></tr>`;
     }).join('')}</tbody></table></div></div>`;
 }
