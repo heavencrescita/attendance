@@ -20,8 +20,8 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **39**, deployed 2026-12-05 (forgot-IN punch, release check, handover in My BWC — see below).
-   v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
+5. Current production version: **40**, deployed 2026-12-10 (punch attempt log, Trace, login reminders, one shift per work
+   day — see below). v39: forgot-IN punch, release check, handover in My BWC. v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
 6. Pushing `main` publishes the pages on GitHub Pages at once. When a change spans both, deploy the
@@ -78,6 +78,23 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   applies the same 3 pm handover cap as admin payroll and explains it on the day.
 - Admin trend charts fetch unreleased months in the background (`fillHistory`, faded bars); app-released months use
   their V9Ref snapshot hours.
+
+## Since v40 (deployed 2026-12-10)
+- `punch_` wraps `punchCore_` and logs every try to the `PunchAttempts` sheet (SAVED / DUPLICATE / NOT_SAVED + error). The
+  punch page sends an `attemptId` and keeps a receipt per WAFF ID in localStorage (`bwc_tries`); tries that never got an
+  answer are sent as `unsent` with the next `staffStatus` and logged as NO_ANSWER (deduped by attemptId).
+- `tracePunches` (admin): one work day's punches (any status, reviewer + note), attempts, face failures, requests, audit.
+  Admin "Trace" button in the daily view and issue detail.
+- `alerts_(empId)` → login reminders, returned by `staffStatus` (when `alerts: true`) and `portal_`: tries not saved and not
+  redone within 30 min (wrong-PIN and "already saved" refusals skipped), FLAGGED punches (urgent after `REVIEW_OVERDUE_H`
+  48 h), HR rejections in 7 days (system supersede/duplicate notes skipped, and days with a correction filed), missing OUT,
+  OUT without IN, request status. Punch page shows 2 + link; My BWC shows all. Admin overview flags punches waiting > 2 days.
+- Work-day rule from `WORKDAY_FROM` 2026-12-01 (`buildShifts`/`dayShift_` in admin.html + me.html, `dayCheck_` in Code.js —
+  keep them in step): a day runs 04:00 → 04:00 IST and is ONE shift, first counted IN → last counted OUT; OUT→IN gaps over
+  30 min are unpaid breaks; an OUT ≤ 30 min before the first IN or a lone IN ≤ 30 min after the last OUT is an ignored
+  "extra tap"; shift `date` = work day. Earlier days keep strict pairing (`pairShifts_`), so paid months don't move.
+  `missedPunch_` uses the same rule. Shift store = the first IN's store (roaming split by store is approximate).
+- My BWC shows REJECTED punches on the day with `why` (`whyRejected_` — HR's own review note is shown to the employee).
 
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
