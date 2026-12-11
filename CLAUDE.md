@@ -20,8 +20,8 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **41**, deployed 2026-12-11 (pay revisions with effective dates, missing-attendance sheet
-   import — see below). v40: punch attempt log, Trace, login reminders, one shift per work day. v39: forgot-IN punch, release check, handover in My BWC. v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
+5. Current production version: **42**, deployed 2026-12-11 (draft payslips + pay queries — see below). v41: pay revisions
+   with effective dates, missing-attendance sheet import. v40: punch attempt log, Trace, login reminders, one shift per work day. v39: forgot-IN punch, release check, handover in My BWC. v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
 6. Pushing `main` publishes the pages on GitHub Pages at once. When a change spans both, deploy the
@@ -107,7 +107,7 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   and the sheet wins — other non-rejected punches from 30 min before IN to 30 min after OUT become REJECTED "Replaced by <label>".
   Rows whose sheet name doesn't match the WAFF ID's name are unticked; non-store branches (godown, manager) book to home branch.
 
-## Since v42 (not yet deployed)
+## Since v42 (deployed 2026-12-11)
 - Draft payslips: admin Payroll (closed, unreleased, non-V9 month) → "Share draft with staff" (`shareDraft`: rows = `payRows_(true)`,
   the page's figures + `detail` breakdown, check-by date, note; re-share replaces; `withdraw`). Stored in `PayDrafts` /
   `DraftShares` (written with `writeAll_`). `portal_` sends `draft` (`draftFor_`) for unreleased months; My BWC shows it as
