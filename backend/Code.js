@@ -75,7 +75,11 @@ const SHEETS = {
   PunchAttempts: ['ts', 'at', 'attemptId', 'empId', 'outcome', 'type', 'punchId', 'status', 'error', 'ua'],
   // Pay terms by effective date. A row holds the terms from `effective` (YYYY-MM-DD) until the next row's date; the first
   // row (effective blank) is what the person was on before the first recorded revision. No rows = Employees terms apply always.
-  PayHistory: ['empId', 'effective', 'payType', 'plan', 'duty', 'woEligible', 'woDays', 'dailyRate', 'note', 'at', 'by']
+  PayHistory: ['empId', 'effective', 'payType', 'plan', 'duty', 'woEligible', 'woDays', 'dailyRate', 'note', 'at', 'by'],
+  // Draft payslips shared with staff to check before the final release: one row per person (the figures admin showed when
+  // it was shared; `detail` is JSON with the breakdown), and one DraftShares row per month. Sharing again replaces both.
+  PayDrafts: ['month', 'empId', 'name', 'net', 'base', 'ot', 'ded', 'add', 'days', 'hrs', 'detail', 'sharedAt'],
+  DraftShares: ['month', 'sharedAt', 'sharedBy', 'checkBy', 'count', 'note']
 };
 const DEFAULT_CONFIG = { goodAccuracyM: 50, defaultRadiusM: 50, halfDayHrs: 4, weekOffsPerMonth: 4, otMultiplier: 1, maxCaptureAccM: 30 };
 
@@ -100,7 +104,7 @@ function doPost(e) {
 const ACTIONS = {
   staffStatus: staffStatus_, punch: punch_, tracePunches: tracePunches_,
   login: login_, logout: logout_, bootstrap: bootstrap_,
-  saveEmployee: saveEmployee_, delPayRevision: delPayRevision_, importMissing: importMissing_, resetPin: resetPin_, bulkPins: bulkPins_,
+  saveEmployee: saveEmployee_, delPayRevision: delPayRevision_, importMissing: importMissing_, shareDraft: shareDraft_, resetPin: resetPin_, bulkPins: bulkPins_,
   saveStore: saveStore_, reviewPunch: reviewPunch_, addManualPunch: addManualPunch_, editPunch: editPunch_,
   addReg: addReg_, delReg: delReg_, setWeekOff: setWeekOff_, getSelfie: getSelfie_,
   saveUser: saveUser_, changePassword: changePassword_, enrollFace: enrollFace_,
@@ -407,7 +411,9 @@ function whyRejected_(r) {
   if (/Duplicate of a punch|Retry flip/.test(n)) return 'Removed — it was a duplicate tap';
   return 'Not accepted by HR' + (n ? ': ' + n.slice(0, 160) : r.reason ? ' (' + String(r.reason).slice(0, 120) + ')' : '');
 }
-const REQ_LABEL_ = { CORRECTION: 'attendance correction', MISSED_PUNCHOUT: 'missed punch-out', FACE_RESET: 'face photo reset', PROFILE: 'details change', PETTY_CASH: 'petty cash' };
+const REQ_LABEL_ = { CORRECTION: 'attendance correction', MISSED_PUNCHOUT: 'missed punch-out', FACE_RESET: 'face photo reset', PROFILE: 'details change', PETTY_CASH: 'petty cash', PAY_QUERY: 'pay query' };
+const PAY_TOPICS_ = { DAYS: 'days or hours', DEDUCTION: 'a deduction', RATE: 'pay rate', OTHER: 'something else' };
+const monthName_ = m => Utilities.formatDate(new Date(m + '-15T12:00:00+05:30'), TZ, 'MMMM yyyy');
 // What a staff member should know about at login: tries that did not save, punches waiting on (or turned down by) HR,
 // days with a missing IN/OUT, and requests. Shown on the punch page and in My BWC. Never blocks anything.
 function alerts_(empId) {
@@ -455,7 +461,20 @@ function alerts_(empId) {
   // 6. Requests: still waiting, or turned down in the last 7 days.
   const pend = reqs.filter(q => q.status === 'PENDING');
   if (pend.length) out.push({ level: 'info', kind: 'REQ_PENDING', text: pend.length + ' request' + (pend.length > 1 ? 's are' : ' is') + ' waiting for your manager (' + pend.map(q => REQ_LABEL_[q.kind] || q.kind.toLowerCase()).filter((x, i, a) => a.indexOf(x) === i).join(', ') + ').' });
-  reqs.filter(q => q.status === 'REJECTED' && Date.parse(q.decidedAt) >= now - 7 * 864e5).forEach(q => {
+  reqs.filter(q => q.kind === 'PAY_QUERY' && q.status !== 'PENDING' && Date.parse(q.decidedAt) >= now - 7 * 864e5).forEach(q => {
+    const d = JSON.parse(q.data || '{}');
+    out.push({ level: 'info', kind: 'PAY_ANSWER', month: d.month, text: 'HR answered your pay query for ' + monthName_(d.month) + (q.decisionNote ? ': “' + String(q.decisionNote).slice(0, 160) + '”' : '.') });
+  });
+  // 7. A draft payslip waiting to be checked (until its check-by date).
+  const rel = released_(), today = today_();
+  rows_('DraftShares').filter(sh => !rel[sh.month] && String(sh.checkBy) >= today).forEach(sh => {
+    if (!rows_('PayDrafts').some(r => r.month === sh.month && r.empId === empId)) return;
+    const asked = reqs.some(q => q.kind === 'PAY_QUERY' && JSON.parse(q.data || '{}').month === sh.month && String(q.createdAt) >= String(sh.sharedAt));
+    if (asked) return;
+    out.push({ level: 'wait', kind: 'DRAFT', month: sh.month, text: 'Your ' + monthName_(sh.month) + ' draft payslip is ready — check it by ' +
+      Utilities.formatDate(new Date(sh.checkBy + 'T12:00:00+05:30'), TZ, 'dd MMM') + ' and tell HR if anything is wrong.' });
+  });
+  reqs.filter(q => q.kind !== 'PAY_QUERY' && q.status === 'REJECTED' && Date.parse(q.decidedAt) >= now - 7 * 864e5).forEach(q => {
     const d = JSON.parse(q.data || '{}');
     out.push({ level: 'bad', kind: 'REQ_REJECTED', date: d.date || '', text: 'Your ' + (REQ_LABEL_[q.kind] || q.kind.toLowerCase()) + ' request' + (d.date ? ' for ' + Utilities.formatDate(new Date(d.date + 'T12:00:00+05:30'), TZ, 'dd MMM') : '') + ' was turned down' + (q.decisionNote ? ': “' + String(q.decisionNote).slice(0, 120) + '”' : '') + '.' });
   });
@@ -717,6 +736,8 @@ function bootstrap_(p) {
     weekOff: rows_('WeekOff').filter(r => r.month === month && real(r)),
     importedShifts: rows_('ImportedShifts').filter(r => r.month === month && real(r)),
     payHistory: rows_('PayHistory').filter(real),
+    draft: rows_('DraftShares').filter(r => r.month === month)[0] || null,
+    draftNets: rows_('PayDrafts').filter(r => r.month === month).map(r => [r.empId, Number(r.net)]),
     v9Ref: v9All.filter(r => r.month === month),
     requests: rows_('Requests').filter(r => r.status === 'PENDING' || String(r.decidedAt) >= iso_(new Date(Date.now() - 45 * 864e5))).map(r => Object.assign(r, { test: isTest_(r.empId) })),
     history: { months, clk: clockByMonth_(), v9: v9All.map(r => ({ empId: r.empId, month: r.month, net: r.net, base: r.base, ot: r.ot, ded: r.ded, add: r.add, days: r.days, hrs: r.hrs, branch: r.branch, status: r.status })) },
@@ -1461,7 +1482,7 @@ function writeAll_(name, objs) {
   sh.getRange(2, 1, objs.length, h.length).setNumberFormat('@').setValues(objs.map(o => h.map(k => o[k] === undefined || o[k] === null ? '' : o[k])));
 }
 const TIME_FIELDS_ = ['start', 'end', 'inT', 'outT'];   // HH:mm fields Sheets sometimes auto-converts to a Date (date portion is the bogus 1899-12-30 time epoch — discard it, keep only the time)
-const DATE_FIELDS_ = ['effective', 'date', 'doj'];   // plain yyyy-MM-dd fields Sheets sometimes auto-converts to a Date — keep only the date, no time/offset (fixes shift-planner dates showing as blank/'—')
+const DATE_FIELDS_ = ['effective', 'checkBy', 'date', 'doj'];   // plain yyyy-MM-dd fields Sheets sometimes auto-converts to a Date — keep only the date, no time/offset (fixes shift-planner dates showing as blank/'—')
 function rows_(name) {
   const sh = sheet_(name); const n = sh.getLastRow();
   if (n < 2) return [];
@@ -1534,6 +1555,7 @@ function portal_(p) {
     punches: allP.filter(r => Number(r.epoch) >= start && Number(r.epoch) < end).map(r => ({ punchId: r.punchId, empId: r.empId, type: r.type, time: r.time, epoch: r.epoch, store: r.store, status: r.status, reason: r.reason,
       why: r.status === 'REJECTED' ? whyRejected_(r) : undefined })),
     alerts: alerts_(emp.id),
+    draft: open ? null : draftFor_(emp.id, month),
     importedShifts: imp.filter(r => r.month === month),
     handoverIns: handoverIns_(everyP, allP, start, end),
     deductions: open ? rows_('Deductions').filter(r => r.empId === emp.id && r.month === month).map(r => ({ category: r.category, amount: r.amount, note: r.note, empId: r.empId })) : [],
@@ -1614,6 +1636,13 @@ function staffRequest_(p) {
       return folder.createFile(Utilities.newBlob(bytes, 'image/jpeg', store + '_' + stamp + '_' + (idx + 1) + '.jpg')).getId();
     });
     clean = { store, date: today_(), category: String(d.category).trim().slice(0, 60), amount, note: String(d.note).trim().slice(0, 300), photoIds };
+  } else if (p.kind === 'PAY_QUERY') {
+    const month = String(d.month || '');
+    if (!/^\d{4}-\d{2}$/.test(month)) throw new Error('Pick the month');
+    if (!released_()[month] && !rows_('PayDrafts').some(r => r.month === month && r.empId === emp.id)) throw new Error('There is no draft or payslip for ' + monthName_(month) + ' yet');
+    if (d.date && !/^\d{4}-\d{2}-\d{2}$/.test(d.date)) throw new Error('Pick a valid date');
+    if (String(d.note || '').trim().length < 5) throw new Error('Tell HR what looks wrong (a few words)');
+    clean = { month, topic: PAY_TOPICS_[d.topic] ? d.topic : 'OTHER', date: d.date || '', note: String(d.note).trim().slice(0, 500) };
   } else throw new Error('Unknown request');
   if (p.kind === 'MISSED_PUNCHOUT' && rows_('Requests').some(r => r.empId === emp.id && r.kind === 'MISSED_PUNCHOUT' && r.status === 'PENDING'))
     throw new Error('You already have a missed punch-out waiting for approval');
@@ -1646,6 +1675,7 @@ function reviewRequest_(p) {
   if ((q.kind === 'MISSED_PUNCHOUT' || q.kind === 'PETTY_CASH' || q.kind === 'FACE_RESET' || q.kind === 'PROFILE') && who.role !== 'hr')
     throw new Error('Only Sarah (HR admin) can review a ' + (q.kind === 'PETTY_CASH' ? 'petty cash expense' : q.kind === 'FACE_RESET' ? 'face photo reset' : q.kind === 'PROFILE' ? 'details update' : 'missed punch-out'));
   const ok = p.decision === 'APPROVE'; const d = JSON.parse(q.data || '{}');
+  if (q.kind === 'PAY_QUERY' && !String(p.note || '').trim()) throw new Error('Write a reply to the employee — they see it in My BWC');
   if (ok && q.kind === 'PROFILE') {
     const emps = rows_('Employees'); const k = emps.findIndex(r => r.id === q.empId);
     if (k < 0) throw new Error('Employee not found');
@@ -1775,6 +1805,43 @@ function testAccount_(p) {
 // workbook already has its figures; for a month run in this app, the admin page sends its computed rows,
 // which are frozen here so later edits do not change a payslip that staff have already seen.
 function released_() { const o = {}; rows_('Releases').forEach(r => { if (r.month) o[r.month] = r; }); return o; }
+// Share (or re-share, or withdraw) draft payslips for a closed, unreleased month: staff see these figures in My BWC as
+// "Draft — not final" and can send a pay query. p.rows: the admin Payroll figures, as for releaseMonth_, plus `detail`.
+function shareDraft_(p) {
+  const who = auth_(p, true);
+  const month = String(p.month || '');
+  if (!/^\d{4}-\d{2}$/.test(month)) throw new Error('Month is required');
+  if (released_()[month]) throw new Error(monthName_(month) + ' payslips are already released');
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const had = rows_('DraftShares').some(r => r.month === month);
+    if (p.withdraw) {
+      writeAll_('PayDrafts', rows_('PayDrafts').filter(r => r.month !== month));
+      writeAll_('DraftShares', rows_('DraftShares').filter(r => r.month !== month));
+      audit_(who.user, 'withdrawDraft', month);
+      return { ok: true, withdrawn: true };
+    }
+    if (month >= periodOf_(today_())) throw new Error('Share the draft after the month ends');
+    const checkBy = /^\d{4}-\d{2}-\d{2}$/.test(p.checkBy || '') ? p.checkBy : addDays_(today_(), 3);
+    if (checkBy < today_()) throw new Error('The check-by date is in the past');
+    const rows = (Array.isArray(p.rows) ? p.rows : []).filter(r => /^WAFF-\d{3,}$/.test(String(r.empId || '')) && !isTest_(r.empId));
+    if (!rows.length) throw new Error('No payroll figures for ' + month + ' — open the month in Payroll first');
+    const at = iso_(new Date()), n = x => Math.round((Number(x) || 0) * 100) / 100;
+    writeAll_('PayDrafts', rows_('PayDrafts').filter(r => r.month !== month).concat(rows.map(r => ({ month, empId: r.empId, name: r.name || '', net: n(r.net), base: n(r.base), ot: n(r.ot),
+      ded: n(r.ded), add: n(r.add), days: n(r.days), hrs: n(r.hrs), detail: JSON.stringify(r.detail || {}).slice(0, 40000), sharedAt: at }))));
+    writeAll_('DraftShares', rows_('DraftShares').filter(r => r.month !== month).concat([{ month, sharedAt: at, sharedBy: who.user, checkBy, count: rows.length, note: String(p.note || '').slice(0, 300) }]));
+    audit_(who.user, had ? 'reshareDraft' : 'shareDraft', month + ': ' + rows.length + ' staff, check by ' + checkBy);
+    return { ok: true, count: rows.length, checkBy, sharedAt: at };
+  } finally { lock.releaseLock(); }
+}
+function draftFor_(empId, month) {
+  const sh = rows_('DraftShares').filter(r => r.month === month)[0]; if (!sh) return null;
+  const r = rows_('PayDrafts').filter(x => x.month === month && x.empId === empId)[0]; if (!r) return null;
+  let detail = {}; try { detail = JSON.parse(r.detail || '{}'); } catch (e) {}
+  return { month, sharedAt: sh.sharedAt, checkBy: sh.checkBy, note: sh.note, net: Number(r.net), base: Number(r.base), ot: Number(r.ot), ded: Number(r.ded), add: Number(r.add),
+    days: Number(r.days), hrs: Number(r.hrs), detail };
+}
+
 function releaseMonth_(p) {
   const who = auth_(p, true);
   const month = String(p.month || '');
@@ -1796,7 +1863,8 @@ function releaseMonth_(p) {
       const flagged = rows_('Punches').filter(r => r.status === 'FLAGGED' && !isTest_(r.empId) && periodOf_(String(r.time).slice(0, 10)) === month).length;
       const reqs = rows_('Requests').filter(r => r.status === 'PENDING' && !isTest_(r.empId) && (r.kind === 'CORRECTION' || r.kind === 'MISSED_PUNCHOUT') &&
         periodOf_(String((JSON.parse(r.data || '{}').date) || '')) === month).length;
-      if (flagged || reqs) throw new Error(month + ' still has ' + flagged + ' flagged punch(es) and ' + reqs + ' pending correction request(s). Review them first, or confirm you want to release anyway.');
+      const qs = rows_('Requests').filter(r => r.status === 'PENDING' && !isTest_(r.empId) && r.kind === 'PAY_QUERY' && JSON.parse(r.data || '{}').month === month).length;
+      if (flagged || reqs || qs) throw new Error(month + ' still has ' + flagged + ' flagged punch(es), ' + reqs + ' pending correction request(s) and ' + qs + ' unanswered pay quer' + (qs === 1 ? 'y' : 'ies') + '. Review them first, or confirm you want to release anyway.');
     }
     if (!have) {
       const rows = (Array.isArray(p.rows) ? p.rows : []).filter(r => /^WAFF-\d{3,}$/.test(String(r.empId || '')) && !isTest_(r.empId));

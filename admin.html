@@ -1576,12 +1576,52 @@ function releaseCard() {
   const D = ST.D; if (D.role !== 'admin' && D.role !== 'hr') return '';
   const rel = (D.releases || []).find(r => r.month === D.month), closed = D.month < periodOf(D.now.slice(0, 10));
   if (rel) return `<div class="card" style="margin-bottom:14px;border-left:4px solid var(--ok)"><div class="row"><div><b>Payslips released to staff</b><div class="muted">${esc(D.monthLabel)} · released by ${esc(rel.releasedBy)} on ${fmtDT_(rel.releasedAt)}. Staff see these figures in My BWC.</div></div><div class="sp"></div><button class="btn" onclick="withdrawRelease()">Withdraw</button></div></div>`;
-  return `<div class="card" style="margin-bottom:14px;border-left:4px solid var(--warn)"><div class="row"><div><b>Not released to staff</b><div class="muted">${closed ? `Staff see their ${esc(D.monthLabel)} attendance but no pay. Release once the payout is done — ${D.hasV9 ? 'the imported payroll figures' : 'the figures on this page'} become their payslips.` : `${esc(D.monthLabel)} is still running. Pay can be released after the month closes.`}</div></div><div class="sp"></div>${closed ? `<button class="btn g" onclick="releasePay()">Release payslips</button>` : ''}</div></div>`;
+  return `<div class="card" style="margin-bottom:14px;border-left:4px solid var(--warn)"><div class="row"><div><b>Not released to staff</b><div class="muted">${closed ? `Staff see their ${esc(D.monthLabel)} attendance but no pay. Release once the payout is done — ${D.hasV9 ? 'the imported payroll figures' : 'the figures on this page'} become their payslips.` : `${esc(D.monthLabel)} is still running. Pay can be released after the month closes.`}</div></div><div class="sp"></div>${closed && !D.hasV9 ? `<button class="btn" onclick="draftDialog()">${D.draft ? 'Share draft again' : 'Share draft with staff'}</button>` : ''}${closed ? `<button class="btn g" onclick="releasePay()">Release payslips</button>` : ''}</div>${closed && !D.hasV9 ? draftStatus() : ''}</div>`;
 }
+// Draft payslips: the figures on this page, shared with staff to check before the final release (shareDraft_ in Code.gs).
+function payRows_(withDetail) {
+  const D = ST.D;
+  return D.pay.filter(x => x.e.status === 'Active' || x.r.days > 0).map(({ e, r }) => Object.assign({ empId: e.id, name: e.name, branch: e.branch, payType: e.payType, plan: e.plan, duty: e.duty, status: e.status,
+    woEligible: e.woEligible, woDays: e.woDays, dailyRate: e.dailyRate, net: r.payable, base: Math.round(r.base * 100) / 100, ot: Math.round(r.otPay * 100) / 100, ded: r.dedT, add: r.addT, days: r.days, hrs: Math.round(r.workH * 100) / 100 },
+    withDetail ? { detail: { payType: e.payType, plan: Number(e.plan) || 0, duty: Number(e.duty) || 9, rate: Math.round(r.rate * 100) / 100, workDates: r.workDates, halfDays: r.halfDays,
+      creditDays: r.creditDays, creditH: Math.round(r.creditH * 100) / 100, otH: Math.round(r.otH * 100) / 100, workDays: r.workDays, calDays: r.calDays, carry: r.carry,
+      ded: r.ded.map(x => ({ category: x.category, amount: Number(x.amount), note: x.note || '' })), add: r.add.map(x => ({ category: x.category, amount: Number(x.amount), note: x.note || '' })),
+      segments: r.segments ? r.segments.map(g => ({ from: g.from, to: g.to, payType: g.payType, plan: g.plan, rate: Math.round(g.rate * 100) / 100 })) : undefined } } : {}));
+}
+function draftQueries_() {
+  const D = ST.D; return (D.requests || []).filter(r => r.kind === 'PAY_QUERY' && !r.test && (() => { try { return JSON.parse(r.data).month === D.month; } catch (e) { return false; } })());
+}
+function draftStatus() {
+  const D = ST.D, dr = D.draft; if (!dr) return '';
+  const q = draftQueries_(), open = q.filter(r => r.status === 'PENDING').length;
+  const was = Object.fromEntries(D.draftNets || []), changed = payRows_(false).filter(r => was[r.empId] !== undefined && Math.round(was[r.empId]) !== Math.round(r.net)).length
+    + payRows_(false).filter(r => was[r.empId] === undefined).length;
+  return `<div class="note" style="margin:12px 0 0">Draft shared with staff on ${fmtDT_(dr.sharedAt)} by ${esc(dr.sharedBy)} · check by <b>${fmtD_(dr.checkBy)}</b> ·
+    ${q.length ? `<a href="#" onclick="go('reqs');return false"><b>${q.length}</b> pay quer${q.length === 1 ? 'y' : 'ies'}${open ? ` (${open} unanswered)` : ''}</a>` : 'no pay queries yet'}
+    ${changed ? ` · <b>${changed}</b> ${changed === 1 ? 'person\'s figures have' : 'people\'s figures have'} changed since — share again so staff see them` : ''}
+    · <a href="#" onclick="withdrawDraft();return false">Withdraw draft</a></div>`;
+}
+function draftDialog() {
+  const D = ST.D, op = openProblems(), rows = payRows_(false);
+  const d3 = new Date(Date.now() + 5.5 * 3600000 + 3 * 864e5).toISOString().slice(0, 10);
+  openDrawer(`<div class="row"><h2 style="margin:0">${D.draft ? 'Share the draft again' : 'Share a draft with staff'}</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
+    <p class="muted">Each of the <b>${rows.length}</b> staff in this payroll sees their own figures from this page in My BWC, marked <b>Draft — not final</b>, with their days, hours, deductions and additions, and can send you a pay query.
+    They are reminded when they sign in until the check-by date. Nothing is paid or final until you release payslips.${D.draft ? ' Sharing again replaces the earlier draft for everyone.' : ''}</p>
+    ${(() => { const l = [op.flagged.length && op.flagged.length + ' flagged punch(es)', op.missingOut.length && op.missingOut.length + ' Missing OUT(s)', op.noIn.length && op.noIn.length + ' OUT(s) without IN', op.reqs.length && op.reqs.length + ' correction request(s)'].filter(Boolean);
+      return l.length ? `<div class="note">Not in these figures yet: ${l.join(', ')}. Staff will see those days as unpaid — fine for a check, but expect queries about them.</div>` : ''; })()}
+    <div class="form" style="margin-top:12px"><label>Staff check by<input type="date" id="dr_by" value="${d3}" min="${D.now.slice(0, 10)}"></label>
+      <label>Note to staff (optional)<input type="text" id="dr_note" maxlength="300" placeholder="e.g. includes the missing-attendance sheet"></label></div>
+    <div class="row" style="margin-top:12px"><button class="btn y" id="dr_go" onclick="shareDraft()">Share with ${rows.length} staff</button></div>`);
+}
+async function shareDraft() {
+  const D = ST.D; $('#dr_go').disabled = true;
+  try { const r = await act({ action: 'shareDraft', month: D.month, checkBy: $('#dr_by').value, note: $('#dr_note').value.trim(), rows: payRows_(true) }, 'Draft shared'); closeDrawer(); }
+  catch (e) { const b = $('#dr_go'); if (b) b.disabled = false; }
+}
+async function withdrawDraft() { if (confirm(`Hide the ${ST.D.monthLabel} draft from staff?`)) await act({ action: 'shareDraft', month: ST.D.month, withdraw: true }, 'Draft withdrawn'); }
 async function releasePay() {
   const D = ST.D;
-  const rows = D.hasV9 ? [] : D.pay.filter(x => x.e.status === 'Active' || x.r.days > 0).map(({ e, r }) => ({ empId: e.id, name: e.name, branch: e.branch, payType: e.payType, plan: e.plan, duty: e.duty, status: e.status,
-    woEligible: e.woEligible, woDays: e.woDays, dailyRate: e.dailyRate, net: r.payable, base: Math.round(r.base * 100) / 100, ot: Math.round(r.otPay * 100) / 100, ded: r.dedT, add: r.addT, days: r.days, hrs: Math.round(r.workH * 100) / 100 }));
+  const rows = D.hasV9 ? [] : payRows_(false);
   const op = D.hasV9 ? null : openProblems();
   if (op && op.total) { ST._releaseRows = rows; return showOpenProblems(op); }
   if (!confirm(`Release ${D.monthLabel} payslips to all staff? They will see these figures in My BWC.`)) return;
@@ -1595,7 +1635,8 @@ function openProblems() {
   const missingOut = D.issues.filter(i => i.kind === 'Missing OUT' && inP(i.punch.time));
   const noIn = D.issues.filter(i => i.kind === 'OUT without IN' && inP(i.punch.time));
   const reqs = (D.requests || []).filter(r => r.status === 'PENDING' && !r.test && (r.kind === 'CORRECTION' || r.kind === 'MISSED_PUNCHOUT') && inP((() => { try { return JSON.parse(r.data || '{}').date; } catch (e) { return ''; } })()));
-  return { flagged, missingOut, noIn, reqs, total: flagged.length + missingOut.length + noIn.length + reqs.length };
+  const payQ = draftQueries_().filter(r => r.status === 'PENDING');
+  return { flagged, missingOut, noIn, reqs, payQ, total: flagged.length + missingOut.length + noIn.length + reqs.length + payQ.length };
 }
 function showOpenProblems(op) {
   const D = ST.D, line = (n, t, tab) => n ? `<li><b>${n}</b> ${t}${tab ? ` · <a href="#" onclick="closeDrawer();go('${tab}');return false">Open →</a>` : ''}</li>` : '';
@@ -1606,6 +1647,7 @@ function showOpenProblems(op) {
     ${line(op.missingOut.length, 'shift(s) with a Missing OUT — those shifts pay 0 h', 'flags')}
     ${line(op.noIn.length, 'OUT punch(es) with no IN — those shifts pay 0 h', 'flags')}
     ${line(op.reqs.length, 'staff correction / missed punch-out request(s) not decided', 'reqs')}
+    ${line(op.payQ.length, 'pay quer' + (op.payQ.length === 1 ? 'y' : 'ies') + ' on the draft not answered', 'reqs')}
   </ul>
   <label class="row" style="gap:8px;margin-top:6px"><input type="checkbox" id="relAck" onchange="$('#relGo').disabled=!this.checked"> I know these are left out — release anyway</label>
   <div class="row" style="margin-top:12px"><button class="btn g" id="relGo" disabled onclick="releaseAnyway()">Release payslips</button></div>`);
@@ -2019,11 +2061,14 @@ async function saveStore() {
 /* ---------------- USERS (admin) ---------------- */
 /* ---------------- STAFF REQUESTS (from My BWC) ---------------- */
 const REQ_F = { phone: 'Mobile', altPhone: 'Other mobile', email: 'Email', address: 'Address', emergencyName: 'Emergency contact', emergencyPhone: 'Emergency number', bankAcct: 'Bank account', ifsc: 'IFSC', acctName: 'Name on account' };
+const PAY_TOPIC = { DAYS: 'days or hours', DEDUCTION: 'a deduction', RATE: 'pay rate', OTHER: 'something else' };
 function reqs() {
   const D = ST.D, R = (D.requests || []).slice().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   const pend = R.filter(r => r.status === 'PENDING'), done = R.filter(r => r.status !== 'PENDING');
   const faceResetPend = pend.filter(r => r.kind === 'FACE_RESET').length;
   const body = r => { let d = {}; try { d = JSON.parse(r.data); } catch (x) {} const e = D.emp[r.empId] || {};
+    if (r.kind === 'PAY_QUERY') { const dn = (ST.D.draftNets || []).find(x => x[0] === r.empId);
+      return `<b>Pay query · ${esc(new Date(d.month + '-15').toLocaleString('en-GB', { month: 'long', year: 'numeric' }))}</b> · about ${esc(PAY_TOPIC[d.topic] || 'something else')}${d.date ? ' · ' + fmtD_(d.date) : ''}${dn && d.month === ST.D.month ? ` · draft NET ${rs(dn[1])}` : ''}<div class="muted">“${esc(d.note)}”</div>`; }
     if (r.kind === 'CORRECTION') return `<b>Missing or wrong punch</b> · ${fmtD_(d.date)} · ${esc(d.inT)}–${esc(d.outT)}<div class="muted">“${esc(d.reason)}”</div>`;
     if (r.kind === 'MISSED_PUNCHOUT') return `<b>Missed punch-out</b> · ${fmtD_(d.date)} · clocked in ${ampm_(String(d.inTime).slice(11, 16))}, says they left ${ampm_(d.outT)}<div class="muted">“${esc(d.reason)}”</div>`;
     if (r.kind === 'FACE_RESET') return `<b>Face photo isn't matching</b><div class="muted">“${esc(d.reason)}”</div><p class="muted" style="margin-top:4px">Approving clears their stored photo — they self-enroll again on their next punch. That re-enrollment uses the same single-frame capture as before, so if the mismatch keeps recurring for this person, re-enroll them yourself from Employees → Edit instead of relying on another self-enroll.</p>`;
@@ -2034,9 +2079,11 @@ function reqs() {
     <p class="muted" style="margin-top:6px">Staff send these from My BWC (heavencrescita.github.io/attendance/me.html). Approving a punch correction adds a manual IN and OUT; approving details updates the employee record. Missed punch-outs, petty cash expenses and face photo resets can only be approved by Sarah (HR admin).</p>
     ${pend.map(r => { const locked = (r.kind === 'MISSED_PUNCHOUT' || r.kind === 'PETTY_CASH' || r.kind === 'FACE_RESET') && D.role !== 'hr'; return `<div class="card" style="margin-top:10px"><div class="row"><div><b>${esc(r.name)}</b> <span class="muted">${r.empId} · ${fmtDT_(r.createdAt)}</span>${r.test ? ' <span class="tag t-mute">test account</span>' : ''}${(r.kind === 'MISSED_PUNCHOUT' || r.kind === 'PETTY_CASH' || r.kind === 'FACE_RESET') ? ' <span class="tag t-warn">needs Sarah</span>' : ''}</div></div>
       <div style="margin:8px 0">${body(r)}</div>
-      ${locked ? `<p class="muted">Only Sarah (HR admin) can review this one.</p>` : `<div class="row"><input type="text" id="rn-${r.requestId}" placeholder="Note to the employee (optional)" style="flex:1"><button class="btn g" onclick="decide('${r.requestId}','APPROVE')">Approve</button><button class="btn r" onclick="decide('${r.requestId}','REJECT')">Reject</button></div>`}</div>`; }).join('') || '<p class="muted">Nothing to review.</p>'}</div>
+      ${locked ? `<p class="muted">Only Sarah (HR admin) can review this one.</p>` : `<div class="row"><input type="text" id="rn-${r.requestId}" placeholder="${r.kind === 'PAY_QUERY' ? 'Reply to the employee (required) — they see it in My BWC' : 'Note to the employee (optional)'}" style="flex:1">${r.kind === 'PAY_QUERY'
+        ? `<button class="btn g" onclick="decide('${r.requestId}','APPROVE')">Fixed · reply</button><button class="btn" onclick="decide('${r.requestId}','REJECT')">No change · reply</button>`
+        : `<button class="btn g" onclick="decide('${r.requestId}','APPROVE')">Approve</button><button class="btn r" onclick="decide('${r.requestId}','REJECT')">Reject</button>`}</div>`}</div>`; }).join('') || '<p class="muted">Nothing to review.</p>'}</div>
   ${done.length ? `<div class="card" style="margin-top:14px"><h2>Recently decided</h2><div class="scroll"><table><thead><tr><th>When</th><th>Employee</th><th>Request</th><th>Decision</th><th>By</th></tr></thead><tbody>
-    ${done.map(r => `<tr><td>${fmtD_(String(r.decidedAt).slice(0, 10))}</td><td>${esc(r.name)} <span class="muted">${r.empId}</span></td><td style="white-space:normal">${body(r)}</td><td>${r.status === 'APPROVED' ? '<span class="tag t-ok">Approved</span>' : '<span class="tag t-bad">Rejected</span>'} <span class="muted">${esc(r.decisionNote)}</span></td><td>${esc(r.decidedBy)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+    ${done.map(r => `<tr><td>${fmtD_(String(r.decidedAt).slice(0, 10))}</td><td>${esc(r.name)} <span class="muted">${r.empId}</span></td><td style="white-space:normal">${body(r)}</td><td>${r.kind === 'PAY_QUERY' ? (r.status === 'APPROVED' ? '<span class="tag t-ok">Fixed</span>' : '<span class="tag t-mute">No change</span>') : r.status === 'APPROVED' ? '<span class="tag t-ok">Approved</span>' : '<span class="tag t-bad">Rejected</span>'} <span class="muted">${esc(r.decisionNote)}</span></td><td>${esc(r.decidedBy)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
   ${(D.role === 'admin' || D.role === 'hr') ? `<div class="card" style="margin-top:14px"><h2>Test account</h2>
     <p class="muted" style="margin-top:-6px">WAFF-901 “Test Employee” works in My BWC and on the punch screen like a real employee, but WAFF-900 to WAFF-999 never count in payroll, the dashboard, exports or the shift planner. Resetting wipes its punches, shifts and requests and loads fresh sample data for this month.</p>
     <button class="btn" onclick="resetTest()">Reset test account</button> <span id="testOut" class="muted"></span></div>

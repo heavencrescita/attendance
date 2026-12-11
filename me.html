@@ -701,6 +701,10 @@ function render() {
     $('th-lbl').textContent = 'Take-home pay';
     $('th-amt').className = 'amt num'; $('th-amt').innerHTML = '<small>₹</small>' + Math.max(0, Math.round(P.net)).toLocaleString('en-IN');
     $('th-badge').className = 'badge final'; $('th-badge').textContent = '● Paid' + (D.releasedAt ? ' · released ' + dShort(D.releasedAt) : '');
+  } else if (D.draft) {
+    $('th-lbl').textContent = 'Draft take-home · ' + monLbl(D.month);
+    $('th-amt').className = 'amt num'; $('th-amt').innerHTML = '<small>₹</small>' + Math.max(0, Math.round(D.draft.net)).toLocaleString('en-IN');
+    $('th-badge').className = 'badge est'; $('th-badge').textContent = '● Draft · not final · check by ' + dShort(D.draft.checkBy).slice(0, -5);
   } else if (live) {
     $('th-lbl').textContent = 'Estimated so far';
     $('th-amt').className = 'amt num'; $('th-amt').innerHTML = '<small>₹</small>' + Math.max(0, Math.round(D.calc.net)).toLocaleString('en-IN');
@@ -778,7 +782,7 @@ function home() {
 function attention() {
   const A = U.D.alerts || []; if (!A.length) return '';
   return `<div class="panel attn" style="border-color:var(--bad)"><h2 style="margin:0 0 2px">Needs your attention</h2><div class="ta" style="margin-bottom:6px">கவனிக்க வேண்டியவை</div>
-    ${A.map(a => `<div class="it ${a.level}"><i></i><div>${esc(a.text)}</div>${a.date && /^(NOT_SAVED|REJECTED|MISSING_OUT|OUT_NO_IN|REQ_REJECTED)$/.test(a.kind) ? `<button class="btn btn-quiet" onclick="attnGo('${a.date}')">${periodOf(a.date) === U.D.month ? 'See day' : 'Report'}</button>` : a.kind === 'REQ_PENDING' ? `<button class="btn btn-quiet" onclick="go('me')">View</button>` : a.date && periodOf(a.date) === U.D.month ? `<button class="btn btn-quiet" onclick="attnGo('${a.date}')">See day</button>` : ''}</div>`).join('')}</div>`;
+    ${A.map(a => `<div class="it ${a.level}"><i></i><div>${esc(a.text)}</div>${(a.kind === 'DRAFT' || a.kind === 'PAY_ANSWER') && a.month ? `<button class="btn btn-quiet" onclick="openSlip('${a.month}')">${a.kind === 'DRAFT' ? 'Check it' : 'View'}</button>` : a.date && /^(NOT_SAVED|REJECTED|MISSING_OUT|OUT_NO_IN|REQ_REJECTED)$/.test(a.kind) ? `<button class="btn btn-quiet" onclick="attnGo('${a.date}')">${periodOf(a.date) === U.D.month ? 'See day' : 'Report'}</button>` : a.kind === 'REQ_PENDING' ? `<button class="btn btn-quiet" onclick="go('me')">View</button>` : a.date && periodOf(a.date) === U.D.month ? `<button class="btn btn-quiet" onclick="attnGo('${a.date}')">See day</button>` : ''}</div>`).join('')}</div>`;
 }
 function attnGo(d) { if (periodOf(d) !== U.D.month) return fixSheet(d); U.sel = d; render(); const el = $('daybox'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
 function att() {
@@ -817,6 +821,46 @@ function revNote(c) {
   if (!c.segments) return '';
   return ' Your pay changed this month: ' + c.segments.map(s => `${dShort(s.from).slice(0, -5)}–${dShort(s.to).slice(0, -5)} at ${s.payType === 'FIXED' ? rs(s.plan) + ' a month (fixed)' : '₹' + s.rate.toFixed(2) + ' an hour (' + rs(s.plan) + ' a month)'}`).join(', ') + '.';
 }
+// Draft payslip: the office's figures for a closed month, shared to check before the final release (shareDraft_ in Code.gs).
+function draftSlip() {
+  const D = U.D, e = D.emp, d = D.draft, x = d.detail || {}, Q = payQueries(D.month);
+  const rate = x.payType === 'FIXED' ? `Fixed salary of ${rs(x.plan)} a month, paid for days worked out of ${x.workDays} working days.`
+    : `Hourly pay at ₹${Number(x.rate || 0).toFixed(2)} an hour (${rs(x.plan)} a month ÷ ${x.calDays} days ÷ ${x.duty} hours).`;
+  const seg = x.segments && x.segments.length ? ' Your pay changed this month: ' + x.segments.map(g => `${dShort(g.from).slice(0, -5)}–${dShort(g.to).slice(0, -5)} at ${g.payType === 'FIXED' ? rs(g.plan) + ' a month (fixed)' : '₹' + Number(g.rate).toFixed(2) + ' an hour (' + rs(g.plan) + ' a month)'}`).join(', ') + '.' : '';
+  return `<div class="slip"><div class="slip-head"><i class="lgimg" aria-hidden="true"></i><div><b>Draft payslip · ${monLbl(D.month)}</b><span>${esc(e.name)} · ${e.id} · ${esc(e.branchName)}</span></div></div>
+   <div class="slip-body">
+    <div class="note" style="margin:0 0 12px">Draft — not final. Please check your days, hours, deductions and additions by <b>${dShort(d.checkBy)}</b>. If anything is wrong, tap “Something's wrong” below.
+      <div class="ta">வரைவு சம்பளச் சீட்டு — சரிபார்த்து, தவறு இருந்தால் தெரிவிக்கவும்</div>${d.note ? `<div style="margin-top:6px">From the office: “${esc(d.note)}”</div>` : ''}</div>
+    <div class="sec">Earnings</div>
+    <div class="ln"><div class="k">${x.payType === 'FIXED' ? 'Salary for days worked' : 'Pay for hours worked'}<small>${(+d.days).toLocaleString('en-IN')} days · ${(+d.hrs).toLocaleString('en-IN', { maximumFractionDigits: 1 })} hours${x.creditDays ? ` · includes ${x.creditDays} paid week-off day${x.creditDays > 1 ? 's' : ''}` : ''}</small></div><div class="v">${rs(d.base)}</div></div>
+    <div class="ln"><div class="k">Overtime${x.otH ? `<small>${Number(x.otH).toFixed(1)} hours</small>` : ''}</div><div class="v">${rs(d.ot)}</div></div>
+    ${(x.add || []).map(a => `<div class="ln"><div class="k">${esc(a.category)}<small>${esc(a.note)}</small></div><div class="v">${rs(a.amount)}</div></div>`).join('')}
+    <div class="sec">Deductions</div>
+    ${(x.ded || []).map(y => `<div class="ln minus"><div class="k">${esc(cat(y.category))}<small>${esc(y.note)}</small></div><div class="v">−${rs(y.amount)}</div></div>`).join('') || '<div class="ln"><div class="k muted">No deductions</div><div class="v">₹0</div></div>'}
+    <div class="net"><b>Take-home if nothing changes</b><span class="num">${rs(Math.max(0, d.net))}</span></div>
+    <p class="how">Shared by the office on ${dShort(d.sharedAt)}. Figures can still change before the final payslip — for example after a correction is approved. ${rate}${seg}</p>
+    <div class="ans noprint"><button class="btn btn-ghost" onclick="U.tab='att';render()">Check my days</button><button class="btn btn-syrup" onclick="querySheet()">Something's wrong</button></div>
+    ${Q.length ? `<div class="sec">Your questions about this month</div>${Q.map(q => `<div class="req"><div class="sp">${esc(PAYQ[q.d.topic] || 'Pay')}${q.d.date ? ' · ' + dayLbl(q.d.date) : ''}<div class="muted" style="font-size:12.5px">“${esc(q.d.note)}”${q.decisionNote ? `<br><b>HR:</b> ${esc(q.decisionNote)}` : ''}</div></div>${qTag(q)}</div>`).join('')}` : ''}
+   </div></div>`;
+}
+const PAYQ = { DAYS: 'Days or hours', DEDUCTION: 'A deduction', RATE: 'Pay rate', OTHER: 'Something else' };
+const qTag = q => q.status === 'PENDING' ? '<span class="tag t-warn">Waiting</span>' : q.status === 'APPROVED' ? '<span class="tag t-ok">Fixed</span>' : '<span class="tag t-mute">Answered</span>';
+function payQueries(m) { return (U.D.requests || []).filter(r => r.kind === 'PAY_QUERY').map(r => { let d = {}; try { d = JSON.parse(r.data); } catch (x) {} return Object.assign({}, r, { d }); }).filter(r => r.d.month === m); }
+function querySheet() {
+  const D = U.D, pr = periodRange(D.month);
+  openSheet(`<h3>Something's wrong with my ${monLbl(D.month)} pay</h3><p class="muted" style="margin:0 0 6px">HR will check and reply here. <span class="ta">HR சரிபார்த்து பதில் அளிப்பார்</span></p><div class="fgrid">
+    <label for="q-topic">What is it about?</label><select class="in" id="q-topic">${Object.keys(PAYQ).map(k => `<option value="${k}">${PAYQ[k]}</option>`).join('')}</select>
+    <label for="q-date">Which day? (if it's about a day)</label><input class="in" id="q-date" type="date" min="${pr.startDate}" max="${pr.endDate}">
+    <label for="q-note">What looks wrong?</label><textarea id="q-note" rows="3" maxlength="500" placeholder="For example: I worked on 12 Nov from 9 am to 6 pm but it shows no hours"></textarea></div>
+    <div class="note hide" id="s-msg"></div>
+    <div class="ans"><button class="btn btn-ghost" onclick="closeSheet()">Cancel</button><button class="btn btn-syrup" id="s-go" onclick="sendQuery()">Send to HR</button></div>`);
+}
+async function sendQuery() {
+  const data = { month: U.D.month, topic: $('q-topic').value, date: $('q-date').value, note: $('q-note').value.trim() };
+  $('s-go').disabled = true;
+  try { await api({ action: 'staffRequest', id: U.id, pin: U.pin, kind: 'PAY_QUERY', data }); sheetMsg('ok', 'Sent. HR will reply here.'); setTimeout(async () => { closeSheet(); U.tab = 'pay'; await load(U.D.month); }, 900); }
+  catch (e) { sheetMsg('bad', e.message); $('s-go').disabled = false; }
+}
 function liveEstimateSlip() {
   const D = U.D, e = D.emp, c = D.calc;
   const rate = e.payType === 'FIXED' ? `Fixed salary of ${rs(e.plan)} a month, paid for days worked out of ${c.workDays} working days.`
@@ -832,7 +876,7 @@ function liveEstimateSlip() {
 }
 function pay() {
   const D = U.D, e = D.emp, c = D.calc, P = D.pay;
-  if (!D.final) { $('main').innerHTML = (D.month >= periodOf(todayIST()) ? liveEstimateSlip() : notReleased()) + payHistory(); return; }
+  if (!D.final) { $('main').innerHTML = (D.draft ? draftSlip() : D.month >= periodOf(todayIST()) ? liveEstimateSlip() : notReleased()) + payHistory(); return; }
   const rate = e.payType === 'FIXED' ? `Fixed salary of ${rs(e.plan)} a month, paid for days worked out of ${c.workDays} working days.`
     : `Hourly pay at ${rs(c.rate)} an hour (₹${Number(e.plan).toLocaleString('en-IN')} a month ÷ ${c.calDays} days ÷ ${e.duty} hours). ${c.creditDays ? `Includes ${c.creditDays} paid week-off day${c.creditDays > 1 ? 's' : ''}.` : ''}` + revNote(c);
   $('main').innerHTML = `
@@ -969,8 +1013,8 @@ function me() {
     <dl class="kv" style="margin-top:12px">${FIELDS.map(([k, l]) => `<dt>${l}</dt><dd>${v(k)}</dd>`).join('')}</dl>
     <p class="muted" style="font-size:13px;margin:12px 0 0">Changes go to your manager to approve. Bank changes are checked before your next salary.</p></div>
   ${R.length ? `<div class="panel"><h2>Your requests</h2>${R.map(r => { let d = {}; try { d = JSON.parse(r.data); } catch (x) {}
-      const what = r.kind === 'CORRECTION' ? `Punch correction for ${dayLbl(d.date)}, ${d.inT}–${d.outT}` : r.kind === 'FACE_RESET' ? 'Face photo reset' : r.kind === 'MISSED_PUNCHOUT' ? 'Missed punch-out' : r.kind === 'PETTY_CASH' ? 'Petty cash expense' : 'Update ' + Object.keys(d).map(k => (FIELDS.find(f => f[0] === k) || [k, k])[1].toLowerCase()).join(', ');
-      return `<div class="req"><div class="sp">${esc(what)}<div class="muted" style="font-size:12.5px">${String(r.createdAt).slice(0, 10)}${r.decisionNote ? ' · ' + esc(r.decisionNote) : ''}</div></div>${r.status === 'PENDING' ? '<span class="tag t-warn">Waiting</span>' : r.status === 'APPROVED' ? '<span class="tag t-ok">Approved</span>' : '<span class="tag t-bad">Not approved</span>'}</div>`; }).join('')}</div>` : ''}
+      const what = r.kind === 'CORRECTION' ? `Punch correction for ${dayLbl(d.date)}, ${d.inT}–${d.outT}` : r.kind === 'FACE_RESET' ? 'Face photo reset' : r.kind === 'MISSED_PUNCHOUT' ? 'Missed punch-out' : r.kind === 'PETTY_CASH' ? 'Petty cash expense' : r.kind === 'PAY_QUERY' ? `Pay query · ${monLbl(d.month)} · ${(PAYQ[d.topic] || '').toLowerCase()}` : 'Update ' + Object.keys(d).map(k => (FIELDS.find(f => f[0] === k) || [k, k])[1].toLowerCase()).join(', ');
+      return `<div class="req"><div class="sp">${esc(what)}<div class="muted" style="font-size:12.5px">${String(r.createdAt).slice(0, 10)}${r.decisionNote ? ' · ' + esc(r.decisionNote) : ''}</div></div>${r.kind === 'PAY_QUERY' ? qTag(r) : r.status === 'PENDING' ? '<span class="tag t-warn">Waiting</span>' : r.status === 'APPROVED' ? '<span class="tag t-ok">Approved</span>' : '<span class="tag t-bad">Not approved</span>'}</div>`; }).join('')}</div>` : ''}
   ${e.hasFace ? `<div class="panel"><h2>Face photo</h2><p class="lead">If punching in keeps saying your face doesn't match, your saved photo may be wrong — tell Sarah and she can reset it. You'll set a new one on your next punch.</p>
     <button class="btn btn-ghost" onclick="faceSheet()">My face isn't matching</button></div>` : ''}
   <div class="panel"><h2>PIN and sign out</h2><p class="lead">Change the PIN you use to punch in and sign in here.</p>

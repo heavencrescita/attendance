@@ -944,7 +944,8 @@ function showAlerts(list) {
   const A = list.filter(a => a.kind !== 'MISSING_OUT' || !S.missed), el = $('attnCard');
   if (!A.length) { el.classList.add('hide'); el.innerHTML = ''; return; }
   const btn = a => /^(NOT_SAVED|REJECTED|OUT_NO_IN|REQ_REJECTED)$/.test(a.kind) && a.date ? `<span class="chg" onclick="attnFix('${a.date}')">Fix →</span>`
-    : a.kind === 'REQ_PENDING' || a.kind === 'WAITING' ? `<a class="chg" href="me.html">See →</a>` : '';
+    : a.kind === 'REQ_PENDING' || a.kind === 'WAITING' || a.kind === 'PAY_ANSWER' ? `<a class="chg" href="me.html">See →</a>`
+    : a.kind === 'DRAFT' ? `<a class="chg" href="me.html">Check it →</a>` : '';
   // Two at most here, so the camera and the punch button stay near the top; the full list is in My BWC.
   el.innerHTML = `<h3>Needs your attention</h3><div class="ta">கவனிக்க வேண்டியவை</div>` + A.slice(0, 2).map(a => `<div class="it ${a.level}"><i></i><div>${a.text.replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]))}</div>${btn(a)}</div>`).join('')
     + (A.length > 2 ? `<div class="it"><i></i><div>${A.length - 2} more</div><a class="chg" href="me.html">See all in My BWC →</a></div>` : '');

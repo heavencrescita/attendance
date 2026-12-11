@@ -107,6 +107,15 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   and the sheet wins — other non-rejected punches from 30 min before IN to 30 min after OUT become REJECTED "Replaced by <label>".
   Rows whose sheet name doesn't match the WAFF ID's name are unticked; non-store branches (godown, manager) book to home branch.
 
+## Since v42 (not yet deployed)
+- Draft payslips: admin Payroll (closed, unreleased, non-V9 month) → "Share draft with staff" (`shareDraft`: rows = `payRows_(true)`,
+  the page's figures + `detail` breakdown, check-by date, note; re-share replaces; `withdraw`). Stored in `PayDrafts` /
+  `DraftShares` (written with `writeAll_`). `portal_` sends `draft` (`draftFor_`) for unreleased months; My BWC shows it as
+  "Draft — not final" (`draftSlip`) with "Something's wrong" → `PAY_QUERY` request {month, topic, date, note}. HR answers in
+  Staff requests ("Fixed · reply" / "No change · reply", reply required). Alerts: `DRAFT` until check-by (hidden once they
+  queried after that share), `PAY_ANSWER` for 7 days. `releaseMonth_` and admin's open-problems list count unanswered pay queries.
+  Admin release card shows queries and how many people's figures changed since the share (`draftNets`).
+
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
   use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side
