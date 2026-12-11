@@ -133,6 +133,7 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
 - `manager.html`: capture-button-enabled-before-camera-ready race; no supervised employee
   face-enrollment flow; black/frozen-camera self-healing fix from `index.html` not ported;
   duplicate `id="ov"` in the shift editor.
-- WAFF-180 (Sowfika Kola): repeated `FACE_MATCH_FAILED` in the face-check-failure log — likely a
-  stale reference photo. The admin "Force face re-enrollment" tool can fix it; not yet done, it's
-  the user's call.
+- WAFF-180: repeated `FACE_MATCH_FAILED` in the face-check-failure log. Earlier notes called WAFF-180 "Sowfika Kola", but the
+  user confirmed (2026-12-11) WAFF-180 is **Sopiya** and Sowfika is **WAFF-104**. If the Employees master still names WAFF-180
+  Sowfika, fix the name — and the reference photo may be the wrong person, which would explain the failures. "Force face
+  re-enrollment" can fix the photo; the user's call.
