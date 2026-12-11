@@ -495,13 +495,16 @@ function termsOn_(e, revs, ymd) {
 // effect on its first day; a revision dated inside the month splits it: days and hours before the date at the old terms,
 // from the date at the new ones. Week-off credit and OT are worked out for the whole month (as before), credit shared by
 // calendar days, OT taken from the latest hours.
+// Overtime is paid per hour at the employee's own hourly rate or the hourly rate of a ₹15,000-a-month, 9-hour-shift job,
+// whichever is lower (₹15,000 ÷ calendar days ÷ 9). Config keys otCapPlan / otCapDuty override the 15,000 and 9.
+const otCap_ = (cfg, calDays) => Number(cfg.otCapPlan || 15000) / calDays / Number(cfg.otCapDuty || 9);
 function calcPay(e, shifts, ctx) {
   const revs = ctx.payRevs || [], pr = periodRange(ctx.month);
   if (!revs.length) return calcPay1_(e, shifts, ctx);
   const cuts = [...new Set(revs.map(r => String(r.effective || '')).filter(d => d > pr.startDate && d <= pr.endDate))].sort();
   if (!cuts.length) return calcPay1_(termsOn_(e, revs, pr.startDate), shifts, ctx);
   const eEnd = termsOn_(e, revs, pr.endDate), whole = calcPay1_(eEnd, shifts, ctx);
-  const cfg = ctx.cfg, calDays = whole.calDays, workDays = whole.workDays, halfH = Number(cfg.halfDayHrs || 4), otMult = Number(cfg.otMultiplier || 1);
+  const cfg = ctx.cfg, calDays = whole.calDays, workDays = whole.workDays, halfH = Number(cfg.halfDayHrs || 4), otMult = Number(cfg.otMultiplier || 1), capH = otCap_(cfg, calDays);
   const bounds = [pr.startDate].concat(cuts), dayMs = 86400000;
   const nextDay = d => new Date(new Date(d + 'T00:00:00Z').getTime() + dayMs).toISOString().slice(0, 10);
   const prevDay = d => new Date(new Date(d + 'T00:00:00Z').getTime() - dayMs).toISOString().slice(0, 10);
@@ -523,21 +526,22 @@ function calcPay(e, shifts, ctx) {
   segs.forEach(s => {
     if (s.payType === 'FIXED') {
       const d = Math.min(s.days, Math.max(0, capLeft)); capLeft -= d;
-      s.base = active ? s.plan / workDays * d : 0; s.otPay = 0; s.creditH = 0;
+      s.base = active ? s.plan / workDays * d : 0; s.otPay = 0; s.otRate = 0; s.creditH = 0;
       s.basis = `₹${inr(s.plan)} ÷ ${workDays} × ${d}`;
     } else {
       s.creditH = s.elig ? whole.creditDays * s.frac * s.duty : 0;
-      s.base = active ? s.rate * (s.clockH + s.creditH - s.otH) : 0; s.otPay = active ? s.otH * s.rate * otMult : 0;
+      s.base = active ? s.rate * (s.clockH + s.creditH - s.otH) : 0; s.otRate = Math.min(s.rate, capH); s.otPay = active ? s.otH * s.otRate * otMult : 0;
       s.basis = `(${s.clockH.toFixed(2)} h + ${s.creditH.toFixed(2)} h week-off − ${s.otH.toFixed(2)} h OT) × ₹${s.rate.toFixed(2)}/h`;
     }
     base += s.base; otPay += s.otPay;
   });
   const fmt = d => Number(d.slice(8, 10)) + ' ' + ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][Number(d.slice(5, 7)) - 1];
   const gross = base + otPay + whole.addT - whole.dedT, net = active ? excelRound(gross / 10) * 10 : 0;
-  return Object.assign({}, whole, { base, otPay, gross, net, payable: Math.max(0, net), carry: Math.max(0, -net),
+  const otH = segs.reduce((t, x) => t + x.otH, 0);
+  return Object.assign({}, whole, { base, otPay, otRate: otH && otMult ? otPay / otH / otMult : whole.otRate, gross, net, payable: Math.max(0, net), carry: Math.max(0, -net),
     creditH: segs.reduce((s, x) => s + x.creditH, 0),
     basis: segs.map(s => `${fmt(s.from)}–${fmt(s.to)}: ${s.basis}`).join(' + '),
-    segments: segs.map(s => ({ from: s.from, to: s.to, payType: s.payType, plan: s.plan, rate: s.rate, clockH: s.clockH, days: s.days, otH: s.otH, creditH: s.creditH, base: s.base, otPay: s.otPay })) });
+    segments: segs.map(s => ({ from: s.from, to: s.to, payType: s.payType, plan: s.plan, rate: s.rate, clockH: s.clockH, days: s.days, otH: s.otH, otRate: s.otRate, creditH: s.creditH, base: s.base, otPay: s.otPay })) });
 }
 // e: employee row; shifts: that employee's shifts dated inside the month; ctx: {month, cfg, ded, add, weekOff, plannerShifts}
 function calcPay1_(e, shifts, ctx) {
@@ -567,7 +571,7 @@ function calcPay1_(e, shifts, ctx) {
   const creditSource = hasPlannerData ? 'planned (' + plannedWO + ' days)' : wo ? 'set by ' + wo.setBy : (eligible ? 'rule' : 'not eligible');
   const creditH = creditDays * duty;
   const active = e.status === 'Active';
-  let base = 0, otH = 0, otPay = 0, basis;
+  let base = 0, otH = 0, otPay = 0, otRate = 0, basis;
   if (e.payType === 'FIXED') {
     base = active ? plan / workDays * Math.min(days, workDays) : 0;
     basis = `₹${inr(plan)} ÷ ${workDays} × min(${days}, ${workDays})`;
@@ -575,14 +579,15 @@ function calcPay1_(e, shifts, ctx) {
     const hrs = clockH + creditH, expH = workDays * duty;
     otH = Math.max(0, clockH - expH);
     base = active ? rate * (hrs - otH) : 0;
-    otPay = active ? otH * rate * otMult : 0;
+    otRate = Math.min(rate, otCap_(cfg, calDays));
+    otPay = active ? otH * otRate * otMult : 0;
     basis = `(${clockH.toFixed(2)} h + ${creditH} h week-off − ${otH.toFixed(2)} h OT) × ₹${rate.toFixed(2)}/h`;
   }
   const ded = (ctx.ded || []).filter(x => x.empId === e.id), add = (ctx.add || []).filter(x => x.empId === e.id);
   const dedT = ded.reduce((s, x) => s + Number(x.amount), 0), addT = add.reduce((s, x) => s + Number(x.amount), 0);
   const gross = base + otPay + addT - dedT;
   const net = active ? excelRound(gross / 10) * 10 : 0;
-  return { workH: clockH, days, halfDays, workDates: workDates.length, calDays, workDays, rate, creditDays, creditSource, creditH, eligible, base, otH, otPay, basis,
+  return { workH: clockH, days, halfDays, workDates: workDates.length, calDays, workDays, rate, creditDays, creditSource, creditH, eligible, base, otH, otRate, otPay, basis,
     ded, add, dedT, addT, gross, net, payable: Math.max(0, net), carry: Math.max(0, -net) };
 }
 function inr(n) { return Math.round(n).toLocaleString('en-IN'); }
@@ -825,7 +830,7 @@ function revNote(c) {
 function draftSlip() {
   const D = U.D, e = D.emp, d = D.draft, x = d.detail || {}, Q = payQueries(D.month);
   const rate = x.payType === 'FIXED' ? `Fixed salary of ${rs(x.plan)} a month, paid for days worked out of ${x.workDays} working days.`
-    : `Hourly pay at ₹${Number(x.rate || 0).toFixed(2)} an hour (${rs(x.plan)} a month ÷ ${x.calDays} days ÷ ${x.duty} hours).`;
+    : `Hourly pay at ₹${Number(x.rate || 0).toFixed(2)} an hour (${rs(x.plan)} a month ÷ ${x.calDays} days ÷ ${x.duty} hours). Overtime is paid at your hourly rate or ₹${(15000 / x.calDays / 9).toFixed(2)} an hour (₹15,000 ÷ ${x.calDays} days ÷ 9 hours), whichever is lower.`;
   const seg = x.segments && x.segments.length ? ' Your pay changed this month: ' + x.segments.map(g => `${dShort(g.from).slice(0, -5)}–${dShort(g.to).slice(0, -5)} at ${g.payType === 'FIXED' ? rs(g.plan) + ' a month (fixed)' : '₹' + Number(g.rate).toFixed(2) + ' an hour (' + rs(g.plan) + ' a month)'}`).join(', ') + '.' : '';
   return `<div class="slip"><div class="slip-head"><i class="lgimg" aria-hidden="true"></i><div><b>Draft payslip · ${monLbl(D.month)}</b><span>${esc(e.name)} · ${e.id} · ${esc(e.branchName)}</span></div></div>
    <div class="slip-body">
@@ -833,7 +838,7 @@ function draftSlip() {
       <div class="ta">வரைவு சம்பளச் சீட்டு — சரிபார்த்து, தவறு இருந்தால் தெரிவிக்கவும்</div>${d.note ? `<div style="margin-top:6px">From the office: “${esc(d.note)}”</div>` : ''}</div>
     <div class="sec">Earnings</div>
     <div class="ln"><div class="k">${x.payType === 'FIXED' ? 'Salary for days worked' : 'Pay for hours worked'}<small>${(+d.days).toLocaleString('en-IN')} days · ${(+d.hrs).toLocaleString('en-IN', { maximumFractionDigits: 1 })} hours${x.creditDays ? ` · includes ${x.creditDays} paid week-off day${x.creditDays > 1 ? 's' : ''}` : ''}</small></div><div class="v">${rs(d.base)}</div></div>
-    <div class="ln"><div class="k">Overtime${x.otH ? `<small>${Number(x.otH).toFixed(1)} hours</small>` : ''}</div><div class="v">${rs(d.ot)}</div></div>
+    <div class="ln"><div class="k">Overtime${x.otH ? `<small>${Number(x.otH).toFixed(1)} hours${x.otRate ? ` at ₹${Number(x.otRate).toFixed(2)} an hour` : ''}</small>` : ''}</div><div class="v">${rs(d.ot)}</div></div>
     ${(x.add || []).map(a => `<div class="ln"><div class="k">${esc(a.category)}<small>${esc(a.note)}</small></div><div class="v">${rs(a.amount)}</div></div>`).join('')}
     <div class="sec">Deductions</div>
     ${(x.ded || []).map(y => `<div class="ln minus"><div class="k">${esc(cat(y.category))}<small>${esc(y.note)}</small></div><div class="v">−${rs(y.amount)}</div></div>`).join('') || '<div class="ln"><div class="k muted">No deductions</div><div class="v">₹0</div></div>'}
@@ -864,12 +869,12 @@ async function sendQuery() {
 function liveEstimateSlip() {
   const D = U.D, e = D.emp, c = D.calc;
   const rate = e.payType === 'FIXED' ? `Fixed salary of ${rs(e.plan)} a month, paid for days worked out of ${c.workDays} working days.`
-    : `Hourly pay at ${rs(c.rate)} an hour (₹${Number(e.plan).toLocaleString('en-IN')} a month ÷ ${c.calDays} days ÷ ${e.duty} hours).`;
+    : `Hourly pay at ${rs(c.rate)} an hour (₹${Number(e.plan).toLocaleString('en-IN')} a month ÷ ${c.calDays} days ÷ ${e.duty} hours). Overtime is paid at your hourly rate or ₹${(15000 / c.calDays / 9).toFixed(2)} an hour (₹15,000 ÷ ${c.calDays} days ÷ 9 hours), whichever is lower.`;
   return `<div class="slip"><div class="slip-head"><i class="lgimg" aria-hidden="true"></i><div><b>Estimate · ${monLbl(D.month)}</b><span>${esc(e.name)} · ${e.id} · ${esc(e.branchName)}</span></div></div>
    <div class="slip-body">
     <div class="sec">Earnings so far</div>
     <div class="ln"><div class="k">${e.payType === 'FIXED' ? 'Salary for days worked' : 'Pay for hours worked'}<small>${(+c.days).toLocaleString('en-IN')} days · ${Math.round(D.hours)} hours</small></div><div class="v">${rs(c.base)}</div></div>
-    <div class="ln"><div class="k">Overtime</div><div class="v">${rs(c.otPay)}</div></div>
+    <div class="ln"><div class="k">Overtime${c.otH ? `<small>${c.otH.toFixed(1)} hours at ₹${c.otRate.toFixed(2)} an hour</small>` : ''}</div><div class="v">${rs(c.otPay)}</div></div>
     <div class="net"><b>Estimated so far</b><span class="num">${rs(Math.max(0, c.net))}</span></div>
     <p class="how">This is a live estimate from your punches, not a final payslip. Deductions, bonuses and week-off credit aren't included yet — they're added once the office finalizes and releases ${monLbl(D.month)}. ${rate}${revNote(c)}</p>
    </div></div>`;

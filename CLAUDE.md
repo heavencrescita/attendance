@@ -116,6 +116,11 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   queried after that share), `PAY_ANSWER` for 7 days. `releaseMonth_` and admin's open-problems list count unanswered pay queries.
   Admin release card shows queries and how many people's figures changed since the share (`draftNets`).
 
+## OT rate cap (pages only, 2026-12-11)
+- `calcPay`/`calcPay1_` (admin + me) pay OT hours at `min(hourly rate, otCap_)`, where `otCap_` = ₹15,000 ÷ calendar days ÷ 9 h
+  (config `otCapPlan` / `otCapDuty` override 15000 / 9). Per pay segment when terms change mid-month. Results carry `otRate`.
+  Applies to every month the engine calculates; months paid on a V9/app snapshot keep their stored figures.
+
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
   use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side
