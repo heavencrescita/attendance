@@ -20,8 +20,8 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **40**, deployed 2026-12-10 (punch attempt log, Trace, login reminders, one shift per work
-   day — see below). v39: forgot-IN punch, release check, handover in My BWC. v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
+5. Current production version: **41**, deployed 2026-12-11 (pay revisions with effective dates, missing-attendance sheet
+   import — see below). v40: punch attempt log, Trace, login reminders, one shift per work day. v39: forgot-IN punch, release check, handover in My BWC. v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
 6. Pushing `main` publishes the pages on GitHub Pages at once. When a change spans both, deploy the
@@ -96,7 +96,7 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   `missedPunch_` uses the same rule. Shift store = the first IN's store (roaming split by store is approximate).
 - My BWC shows REJECTED punches on the day with `why` (`whyRejected_` — HR's own review note is shown to the employee).
 
-## Since v41 (not yet deployed)
+## Since v41 (deployed 2026-12-11)
 - Pay revisions: `PayHistory` sheet (empId, effective, terms, note). `saveEmployee_` refuses a pay-term change (`PAY_FIELDS_`,
   compared via `normPay_`) without `payEffective`; the first revision also writes a blank-dated "before" row. The Employees row
   holds the latest revision. `delPayRevision` removes one. Engine (admin + me): `calcPay` pays a month on the terms in effect on
