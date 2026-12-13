@@ -563,12 +563,19 @@ function calcPay1_(e, shifts, ctx) {
   const woMax = e.woDays === '' || e.woDays == null ? Number(cfg.weekOffsPerMonth || 4) : Number(e.woDays);
   const rate = eligible ? plan / (calDays * duty) : (Number(e.dailyRate) || plan / calDays) / duty;
   const wo = (ctx.weekOff || []).find(w => w.empId === e.id);
-  const ruleCredit = eligible ? Math.min(woMax, days >= workDays ? woMax : Math.floor((days + 1) / 7)) : 0;
+  // Week-off rule counts every DATE worked as a whole day: a half day is half a day of leave (its hours simply aren't paid)
+  // and never costs a week-off. Worked all working days → the full woMax; otherwise 1 per 6 days worked.
+  const ruleDays = workDates.length;
+  const ruleCredit = eligible ? Math.min(woMax, ruleDays >= workDays ? woMax : Math.floor((ruleDays + 1) / 7)) : 0;
   const pr = periodRange(ctx.month);
   const plannedWO = ctx.plannerShifts ? weekOffDaysFromPlanner(ctx.plannerShifts, e.id, pr) : 0;
-  const hasPlannerData = ctx.plannerShifts && (ctx.plannerShifts || []).some(s => s.empId === e.id && s.type === 'WEEKOFF' && s.date >= pr.startDate && s.date <= pr.endDate);
-  const creditDays = hasPlannerData ? plannedWO : (wo ? Number(wo.days) : ruleCredit);
-  const creditSource = hasPlannerData ? 'planned (' + plannedWO + ' days)' : wo ? 'set by ' + wo.setBy : (eligible ? 'rule' : 'not eligible');
+  const hasPlannerData = ctx.plannerShifts && (ctx.plannerShifts || []).some(s => s.empId === e.id && s.type === 'WEEKOFF' && s.status === 'ACCEPTED' && s.date >= pr.startDate && s.date <= pr.endDate);
+  // HR's own number for the month wins. Otherwise accepted planner week-offs can only ADD to the rule, never cut it
+  // (a manager who planned 1 of 4 week-offs used to cut the credit to 1), capped at the employee's monthly week-offs.
+  const planned = hasPlannerData ? plannedWO : 0;
+  const creditDays = wo ? Number(wo.days) : eligible ? Math.min(woMax, Math.max(ruleCredit, planned)) : planned;
+  const creditKind = wo ? 'manual' : planned && planned >= ruleCredit ? 'planned' : eligible ? 'rule' : 'none';
+  const creditSource = wo ? 'set by ' + wo.setBy : creditKind === 'planned' ? 'planned (' + plannedWO + ' days)' : eligible ? 'rule' + (planned ? ` (${planned} planned)` : '') : 'not eligible';
   const creditH = creditDays * duty;
   const active = e.status === 'Active';
   let base = 0, otH = 0, otPay = 0, otRate = 0, basis;
@@ -587,7 +594,7 @@ function calcPay1_(e, shifts, ctx) {
   const dedT = ded.reduce((s, x) => s + Number(x.amount), 0), addT = add.reduce((s, x) => s + Number(x.amount), 0);
   const gross = base + otPay + addT - dedT;
   const net = active ? excelRound(gross / 10) * 10 : 0;
-  return { workH: clockH, days, halfDays, workDates: workDates.length, calDays, workDays, rate, creditDays, creditSource, creditH, eligible, base, otH, otRate, otPay, basis,
+  return { workH: clockH, days, halfDays, workDates: workDates.length, calDays, workDays, rate, creditDays, creditSource, creditKind, creditH, eligible, base, otH, otRate, otPay, basis,
     ded, add, dedT, addT, gross, net, payable: Math.max(0, net), carry: Math.max(0, -net) };
 }
 function inr(n) { return Math.round(n).toLocaleString('en-IN'); }

@@ -121,6 +121,12 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   (config `otCapPlan` / `otCapDuty` override 15000 / 9). Per pay segment when terms change mid-month. Results carry `otRate`.
   Applies to every month the engine calculates; months paid on a V9/app snapshot keep their stored figures.
 
+## Week-off credit (pages only, 2026-12-13)
+- `calcPay1_` (admin + me): HR's number for the month (`weekOff`, "set by") wins; else eligible staff get
+  `min(woMax, max(rule, accepted planner WEEKOFFs))` — the planner can only add (it used to replace the rule, so 1 planned
+  week-off cut the credit to 1). The rule counts DATES worked (`ruleDays = workDates.length`): a half day is half a day of
+  leave and never costs a week-off. Not-eligible staff keep the planner count. Results carry `creditKind` (manual/planned/rule/none).
+
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
   use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side

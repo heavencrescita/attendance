@@ -430,12 +430,19 @@ function calcPay1_(e, shifts, ctx) {
   const woMax = e.woDays === '' || e.woDays == null ? Number(cfg.weekOffsPerMonth || 4) : Number(e.woDays);
   const rate = eligible ? plan / (calDays * duty) : (Number(e.dailyRate) || plan / calDays) / duty;
   const wo = (ctx.weekOff || []).find(w => w.empId === e.id);
-  const ruleCredit = eligible ? Math.min(woMax, days >= workDays ? woMax : Math.floor((days + 1) / 7)) : 0;
+  // Week-off rule counts every DATE worked as a whole day: a half day is half a day of leave (its hours simply aren't paid)
+  // and never costs a week-off. Worked all working days → the full woMax; otherwise 1 per 6 days worked.
+  const ruleDays = workDates.length;
+  const ruleCredit = eligible ? Math.min(woMax, ruleDays >= workDays ? woMax : Math.floor((ruleDays + 1) / 7)) : 0;
   const pr = periodRange(ctx.month);
   const plannedWO = ctx.plannerShifts ? weekOffDaysFromPlanner(ctx.plannerShifts, e.id, pr) : 0;
   const hasPlannerData = ctx.plannerShifts && (ctx.plannerShifts || []).some(s => s.empId === e.id && s.type === 'WEEKOFF' && s.status === 'ACCEPTED' && s.date >= pr.startDate && s.date <= pr.endDate);
-  const creditDays = hasPlannerData ? plannedWO : (wo ? Number(wo.days) : ruleCredit);
-  const creditSource = hasPlannerData ? 'planned (' + plannedWO + ' days)' : wo ? 'set by ' + wo.setBy : (eligible ? 'rule' : 'not eligible');
+  // HR's own number for the month wins. Otherwise accepted planner week-offs can only ADD to the rule, never cut it
+  // (a manager who planned 1 of 4 week-offs used to cut the credit to 1), capped at the employee's monthly week-offs.
+  const planned = hasPlannerData ? plannedWO : 0;
+  const creditDays = wo ? Number(wo.days) : eligible ? Math.min(woMax, Math.max(ruleCredit, planned)) : planned;
+  const creditKind = wo ? 'manual' : planned && planned >= ruleCredit ? 'planned' : eligible ? 'rule' : 'none';
+  const creditSource = wo ? 'set by ' + wo.setBy : creditKind === 'planned' ? 'planned (' + plannedWO + ' days)' : eligible ? 'rule' + (planned ? ` (${planned} planned)` : '') : 'not eligible';
   const creditH = creditDays * duty;
   const active = e.status === 'Active';
   let base = 0, otH = 0, otPay = 0, otRate = 0, basis;
@@ -454,7 +461,7 @@ function calcPay1_(e, shifts, ctx) {
   const dedT = ded.reduce((s, x) => s + Number(x.amount), 0), addT = add.reduce((s, x) => s + Number(x.amount), 0);
   const gross = base + otPay + addT - dedT;
   const net = active ? excelRound(gross / 10) * 10 : 0;
-  return { workH: clockH, days, halfDays, workDates: workDates.length, calDays, workDays, rate, creditDays, creditSource, creditH, eligible, base, otH, otRate, otPay, basis,
+  return { workH: clockH, days, halfDays, workDates: workDates.length, calDays, workDays, rate, creditDays, creditSource, creditKind, creditH, eligible, base, otH, otRate, otPay, basis,
     ded, add, dedT, addT, gross, net, payable: Math.max(0, net), carry: Math.max(0, -net) };
 }
 function inr(n) { return Math.round(n).toLocaleString('en-IN'); }
@@ -1034,7 +1041,7 @@ function showRules() {
     <li>A shift under ${D.config.halfDayHrs} h counts as ½ day.</li>
     <li>FIXED: planned × min(days, working days) ÷ working days (working days = days in month − ${D.config.weekOffsPerMonth}).</li>
     <li>HOURLY: (hours + paid week-off hours) × planned ÷ (days in month × duty hrs). Hours above working days × duty are overtime.</li>
-    <li>Week-off days: <b>auto = 1 per 6 days worked, max ${D.config.weekOffsPerMonth}</b> until set by hand in Payroll.</li>
+    <li>Week-off days: <b>auto = 1 per 6 days worked (a half day counts as a day worked), max ${D.config.weekOffsPerMonth}</b>; accepted planner week-offs can raise it, never lower it; a number set by hand in Payroll wins.</li>
     <li>NET rounded to ₹10. Only APPROVED / ACCEPTED / MANUAL punches count.</li>
     <li>Months imported from a V9 workbook show the workbook's own figures on this dashboard.</li></ol>`);
 }
@@ -1831,7 +1838,7 @@ function pay() {
     ${R.map(x => { const { e, r, branchSplit: bs } = x; const f = branchFrac_(x, b); const net = r.net * f, base = r.base * f, ot = r.otPay * f, ded = r.dedT * f, add = r.addT * f;
       return `<tr class="click" onclick="if(event.target.tagName!=='INPUT')showCalc('${e.id}')"><td>${e.id}</td><td><b>${esc(e.name)}</b></td><td>${esc(branchName(e.branch))}${bs && bs.length > 1 ? ` <span class="tag t-mute" title="${bs.map(a => branchName(a.branch) + ' ' + (a.frac * 100).toFixed(0) + '%').join(' · ')}">split</span>` : (bs && bs[0].branch !== e.branch ? ` <span class="tag t-warn" title="Roster says ${esc(branchName(e.branch))}; attendance this month is all at ${esc(branchName(bs[0].branch))}">moved?</span>` : '')}</td><td>${e.payType}</td>
       <td class="num">${r.days}</td><td class="num">${(r.workH * f).toFixed(1)}</td>
-      <td class="num">${r.eligible ? `<input class="mini" type="number" min="0" max="8" value="${r.creditDays}" onchange="setWO('${e.id}',this.value)" title="${r.creditSource}"> ${r.creditSource === 'rule' ? '' : '<span class="tag t-mute">manual</span>'}` : '<span class="muted">—</span>'}</td>
+      <td class="num">${r.eligible ? `<input class="mini" type="number" min="0" max="8" value="${r.creditDays}" onchange="setWO('${e.id}',this.value)" title="${r.creditSource}"> ${r.creditKind === 'manual' ? '<span class="tag t-mute">manual</span>' : r.creditKind === 'planned' ? '<span class="tag t-mute">planned</span>' : ''}` : '<span class="muted">—</span>'}</td>
       <td class="num">${rs(base)}</td><td class="num">${ot ? rs(ot) : '<span class="muted">—</span>'}</td><td class="num">${ded ? rs(ded) : '<span class="muted">—</span>'}</td><td class="num">${add ? rs(add) : '<span class="muted">—</span>'}</td>
       <td class="num"><b style="${net < 0 ? 'color:var(--bad)' : ''}">${rs(net)}</b>${f < 1 ? ` <span class="muted" style="font-size:11px">· ${(f * 100).toFixed(0)}%</span>` : ''}</td>
       ${D.hasV9 ? `<td class="num">${x9(e.id, r.net)}</td>` : ''}
