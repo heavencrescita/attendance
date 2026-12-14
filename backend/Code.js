@@ -1011,6 +1011,7 @@ function nearbySameType_(empId, type, ep) {
 const SHEET_WINDOW_MIN = 30;
 function importMissing_(p) {
   const who = auth_(p, true);
+  if (p.force && who.role !== 'admin') throw new Error('Only admin can import into a month whose payslips are already released');
   const label = String(p.label || 'missing-attendance sheet').slice(0, 80);
   const rows = Array.isArray(p.rows) ? p.rows : [];
   if (!rows.length) throw new Error('No rows to import');

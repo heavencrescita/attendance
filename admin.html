@@ -1596,6 +1596,7 @@ function releaseCard() {
 // Only for months released from the app — a V9-workbook month's reference figures came from the workbook, not this engine.
 function arrearsRows_() {
   const D = ST.D;
+  if (D.role !== 'admin') return null;   // admin only — not HR
   if (!(D.releases || []).some(r => r.month === D.month) || !(D.v9Ref || []).length || (D.v9Ref || []).some(v => v.source !== 'APP')) return null;
   return D.pay.filter(x => x.v9 === null ? x.r.payable > 0 : Math.round(x.r.payable) !== Math.round(x.v9))
     .map(x => ({ id: x.e.id, name: x.e.name, paid: x.v9 || 0, now: x.r.payable, diff: Math.round(x.r.payable - (x.v9 || 0)) }))
@@ -1611,6 +1612,7 @@ function arrearsNote_() {
 const monthLabel_ = m => new Date(m + '-15').toLocaleString('en-GB', { month: 'short', year: 'numeric' });
 const AR = { rows: [] };
 async function arrearsDialog() {
+  if (ST.D.role !== 'admin') return toast('Only admin can pay arrears', true);
   const D = ST.D, month = D.month, next = addMonths(month, 1), tag = '[' + month + ']';
   openDrawer(`<div class="row"><h2 style="margin:0">Arrears · ${esc(D.monthLabel)}</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div><p class="muted">Checking what's already been added in ${esc(monthLabel_(next))}…</p>`);
   $('#panel').classList.add('wide');
@@ -1831,6 +1833,7 @@ async function miPreview() {
   MI.rows.forEach(r => { if (r.srvErr) { r.bad = null; r.srvErr = false; r.on = true; } r.srv = null; });   // re-ask the server, e.g. after the released-months tick
   const out = $('#mi_out'), ok = MI.rows.filter(r => !r.bad);
   out.innerHTML = '<p class="muted">Checking against the punches already saved…</p>';
+  if (ST.D.role !== 'admin') MI.force = false;   // released months: admin only
   const res = ok.length ? await api({ action: 'importMissing', dryRun: true, force: MI.force, label: $('#mi_label').value, rows: ok.map(r => ({ empId: r.empId, inT: r.inT, outT: r.outT, store: r.store, sheetName: r.sheetName })) }) : { rows: [] };
   res.rows.forEach((x, k) => { const r = ok[x.k]; r.srv = x; if (x.error) { r.bad = x.error; r.on = false; r.srvErr = true; } if (x.already) r.on = false; });
   miRender();
@@ -1845,7 +1848,7 @@ function miRender() {
       <div class="card kpi accent"><div class="l">Ticked to import</div><div class="v">${on.length}</div><div class="s">${on.reduce((s, r) => s + r.hours, 0).toFixed(1)} h</div></div>
       <div class="card kpi"><div class="l">App punches replaced</div><div class="v">${rep}</div></div>
       <div class="card kpi"><div class="l">Skipped</div><div class="v">${R.length - on.length}</div><div class="s">${R.filter(r => r.srv && r.srv.already).length} already imported</div></div></div>
-    ${MI.force || R.some(r => r.srvErr && /already released/.test(r.bad || '')) ? `<div class="note" style="margin-bottom:10px"><label><input type="checkbox" ${MI.force ? 'checked' : ''} onchange="MI.force=this.checked;miPreview()">
+    ${ST.D.role === 'admin' && (MI.force || R.some(r => r.srvErr && /already released/.test(r.bad || ''))) ? `<div class="note" style="margin-bottom:10px"><label><input type="checkbox" ${MI.force ? 'checked' : ''} onchange="MI.force=this.checked;miPreview()">
       <b>Include rows in months already released</b> (${R.filter(miRelMonth).length} row(s))</label><div class="muted" style="margin-top:4px">Their payslips stay exactly as released and paid. The extra pay shows on that month's Payroll under
       <b>Changed since release</b>, where you can pay it as arrears in the next month.</div></div>` : ''}
     <div class="row" style="margin-bottom:8px"><label><input type="checkbox" id="mi_issues" ${MI.onlyIssues ? 'checked' : ''} onchange="MI.onlyIssues=this.checked;miRender()"> Show only rows that need a look</label><div class="sp"></div>
