@@ -20,7 +20,7 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **42**, deployed 2026-12-11 (draft payslips + pay queries — see below). v41: pay revisions
+5. Current production version: **43**, deployed 2026-12-14 (released-month attendance import admin-only — see below). v42: draft payslips + pay queries. v41: pay revisions
    with effective dates, missing-attendance sheet import. v40: punch attempt log, Trace, login reminders, one shift per work day. v39: forgot-IN punch, release check, handover in My BWC. v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
@@ -133,7 +133,7 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
 - Released app months (all V9Ref rows `source: APP`): Payroll's release card shows "Changed since release" (`arrearsRows_`: NET payable
   now ≠ released NET). "Pay as arrears in <next month>" (`arrearsDialog`) fetches the next month's bootstrap, counts additions whose note
   holds `[yyyy-mm]`, and adds the rest as `ARREARS` additions in the next month. Lower-than-paid rows are listed, never deducted.
-- Both are hidden unless `D.role === 'admin'`; `importMissing_` refuses `force` from any other role (backend check, needs v43).
+- Both are hidden unless `D.role === 'admin'`; `importMissing_` refuses `force` from any other role (backend check, v43).
 
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
