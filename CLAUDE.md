@@ -127,6 +127,13 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   week-off cut the credit to 1). The rule counts DATES worked (`ruleDays = workDates.length`): a half day is half a day of
   leave and never costs a week-off. Not-eligible staff keep the planner count. Results carry `creditKind` (manual/planned/rule/none).
 
+## Released-month import + arrears (pages only, 2026-12-14)
+- Missing-attendance import: rows in a released month are refused unless the preview's "Include rows in months already released"
+  tick is on (`MI.force` → `importMissing` `force`, which the backend already accepted). Released payslips (V9Ref) never change.
+- Released app months (all V9Ref rows `source: APP`): Payroll's release card shows "Changed since release" (`arrearsRows_`: NET payable
+  now ≠ released NET). "Pay as arrears in <next month>" (`arrearsDialog`) fetches the next month's bootstrap, counts additions whose note
+  holds `[yyyy-mm]`, and adds the rest as `ARREARS` additions in the next month. Lower-than-paid rows are listed, never deducted.
+
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
   use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side

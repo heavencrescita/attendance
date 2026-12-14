@@ -1587,8 +1587,65 @@ function delReg(kind, rowId) { if (confirmInline('Remove this entry?')) act({ ac
 function releaseCard() {
   const D = ST.D; if (D.role !== 'admin' && D.role !== 'hr') return '';
   const rel = (D.releases || []).find(r => r.month === D.month), closed = D.month < periodOf(D.now.slice(0, 10));
-  if (rel) return `<div class="card" style="margin-bottom:14px;border-left:4px solid var(--ok)"><div class="row"><div><b>Payslips released to staff</b><div class="muted">${esc(D.monthLabel)} · released by ${esc(rel.releasedBy)} on ${fmtDT_(rel.releasedAt)}. Staff see these figures in My BWC.</div></div><div class="sp"></div><button class="btn" onclick="withdrawRelease()">Withdraw</button></div></div>`;
+  if (rel) return `<div class="card" style="margin-bottom:14px;border-left:4px solid var(--ok)"><div class="row"><div><b>Payslips released to staff</b><div class="muted">${esc(D.monthLabel)} · released by ${esc(rel.releasedBy)} on ${fmtDT_(rel.releasedAt)}. Staff see these figures in My BWC.</div></div><div class="sp"></div><button class="btn" onclick="withdrawRelease()">Withdraw</button></div>${arrearsNote_()}</div>`;
   return `<div class="card" style="margin-bottom:14px;border-left:4px solid var(--warn)"><div class="row"><div><b>Not released to staff</b><div class="muted">${closed ? `Staff see their ${esc(D.monthLabel)} attendance but no pay. Release once the payout is done — ${D.hasV9 ? 'the imported payroll figures' : 'the figures on this page'} become their payslips.` : `${esc(D.monthLabel)} is still running. Pay can be released after the month closes.`}</div></div><div class="sp"></div>${closed && !D.hasV9 ? `<button class="btn" onclick="draftDialog()">${D.draft ? 'Share draft again' : 'Share draft with staff'}</button>` : ''}${closed ? `<button class="btn g" onclick="releasePay()">Release payslips</button>` : ''}</div>${closed && !D.hasV9 ? draftStatus() : ''}</div>`;
+}
+// Changed since release: a released month's payslips never change, but punches approved or imported afterwards change what the
+// month's figures work out to. The difference (this page's NET payable − the released one) is paid as an ARREARS addition in the
+// next month; each such addition carries "[yyyy-mm]" in its note, so what was already added is counted and never added twice.
+// Only for months released from the app — a V9-workbook month's reference figures came from the workbook, not this engine.
+function arrearsRows_() {
+  const D = ST.D;
+  if (!(D.releases || []).some(r => r.month === D.month) || !(D.v9Ref || []).length || (D.v9Ref || []).some(v => v.source !== 'APP')) return null;
+  return D.pay.filter(x => x.v9 === null ? x.r.payable > 0 : Math.round(x.r.payable) !== Math.round(x.v9))
+    .map(x => ({ id: x.e.id, name: x.e.name, paid: x.v9 || 0, now: x.r.payable, diff: Math.round(x.r.payable - (x.v9 || 0)) }))
+    .sort((a, b) => b.diff - a.diff);
+}
+function arrearsNote_() {
+  const rows = arrearsRows_(); if (!rows || !rows.length) return '';
+  const up = rows.filter(r => r.diff > 0), down = rows.filter(r => r.diff < 0), next = addMonths(ST.D.month, 1);
+  return `<div class="row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)"><div><b>Changed since release</b><div class="muted">${rows.length} ${rows.length === 1 ? 'person\'s' : 'people\'s'} figures moved after the payslips were released
+    (punches approved or imported later)${up.length ? ` · ${up.length} higher by ${rs(up.reduce((s, r) => s + r.diff, 0))} in all` : ''}${down.length ? ` · ${down.length} now ${rs(-down.reduce((s, r) => s + r.diff, 0))} lower` : ''}.</div></div>
+    <div class="sp"></div><button class="btn y" onclick="arrearsDialog()">Pay as arrears in ${esc(monthLabel_(next))}…</button></div>`;
+}
+const monthLabel_ = m => new Date(m + '-15').toLocaleString('en-GB', { month: 'short', year: 'numeric' });
+const AR = { rows: [] };
+async function arrearsDialog() {
+  const D = ST.D, month = D.month, next = addMonths(month, 1), tag = '[' + month + ']';
+  openDrawer(`<div class="row"><h2 style="margin:0">Arrears · ${esc(D.monthLabel)}</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div><p class="muted">Checking what's already been added in ${esc(monthLabel_(next))}…</p>`);
+  $('#panel').classList.add('wide');
+  let nd; try { nd = await api({ action: 'bootstrap', month: next }); } catch (e) { $('#panel').querySelector('p').textContent = e.message; return; }
+  if (ST.D.month !== month) return;
+  const done = {}; (nd.additions || []).filter(a => String(a.note || '').indexOf(tag) >= 0).forEach(a => { done[a.empId] = (done[a.empId] || 0) + Number(a.amount || 0); });
+  Object.assign(AR, { month, next, tag, rows: (arrearsRows_() || []).map(r => { const add = Math.max(0, r.diff - (done[r.id] || 0)); return Object.assign(r, { done: done[r.id] || 0, add, on: add > 0 }); }) });
+  arrearsRender();
+}
+function arrearsRender() {
+  const on = AR.rows.filter(r => r.on && r.add > 0), tot = on.reduce((s, r) => s + r.add, 0);
+  openDrawer(`<div class="row"><h2 style="margin:0">Arrears · ${esc(ST.D.monthLabel)}</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
+    <p class="muted">${esc(ST.D.monthLabel)} payslips stay exactly as released and paid. Each ticked row is added to <b>${esc(monthLabel_(AR.next))}</b> as an <b>ARREARS</b> addition for the difference, so it is paid with that month's salary.
+      Anyone now <b>lower</b> than what was paid is listed but never deducted automatically — add a deduction by hand if it should be recovered.</p>
+    <div class="scroll"><table><thead><tr><th></th><th>WAFF ID</th><th>Name</th><th class="num">Released</th><th class="num">Now</th><th class="num">Difference</th><th class="num">Already added</th><th class="num">To add</th></tr></thead><tbody>
+    ${AR.rows.map((r, i) => `<tr${r.add > 0 ? '' : ' style="opacity:.6"'}><td>${r.add > 0 ? `<input type="checkbox" ${r.on ? 'checked' : ''} onchange="AR.rows[${i}].on=this.checked;arrearsRender()">` : ''}</td>
+      <td>${esc(r.id)}</td><td>${esc(r.name)}</td><td class="num">${rs(r.paid)}</td><td class="num">${rs(r.now)}</td><td class="num" style="color:${r.diff < 0 ? 'var(--bad)' : 'var(--ok)'}">${r.diff > 0 ? '+' : '−'}${rs(Math.abs(r.diff))}</td>
+      <td class="num">${r.done ? rs(r.done) : '—'}</td><td class="num"><b>${r.add > 0 ? rs(r.add) : r.diff < 0 ? '<span class="tag t-warn">lower — not deducted</span>' : '<span class="tag t-ok">done</span>'}</b></td></tr>`).join('')}
+    </tbody></table></div>
+    <div class="row" style="margin-top:12px"><div class="sp"></div><button class="btn y" id="ar_go" ${on.length ? '' : 'disabled'} onclick="arrearsAdd()">Add ${on.length} arrears (${rs(tot)}) to ${esc(monthLabel_(AR.next))}</button></div>`);
+  $('#panel').classList.add('wide');
+}
+async function arrearsAdd() {
+  const on = AR.rows.filter(r => r.on && r.add > 0), btn = $('#ar_go'); if (!on.length) return;
+  btn.disabled = true; let n = 0;
+  try {
+    for (const r of on) {
+      btn.textContent = `Adding ${++n} of ${on.length}…`;
+      await api({ action: 'addReg', kind: 'addition', empId: r.id, month: AR.next, category: 'ARREARS', amount: r.add,
+        note: `${ST.D.monthLabel} arrears ${AR.tag}: released ${rs(r.paid)}, now ${rs(r.now)}` });
+      r.done += r.add; r.add = 0; r.on = false;
+    }
+    toast(`${on.length} arrears added to ${monthLabel_(AR.next)}`);
+  } catch (e) { toast(e.message + (n > 1 ? ` — ${n - 1} were added before this` : ''), true); }
+  arrearsRender();
 }
 // Draft payslips: the figures on this page, shared with staff to check before the final release (shareDraft_ in Code.gs).
 function payRows_(withDetail) {
@@ -1677,8 +1734,9 @@ function branchFrac_(x, b) {
 /* ---------------- MISSING-ATTENDANCE SHEET ----------------
    HR's Excel list of shifts the app never recorded (columns: name, EMP CODE, DATE, BRANCH, IN, OUT, TOTAL). Each ticked row becomes a
    MANUAL IN + OUT; the server replaces any other punch of that person from 30 min before to 30 min after (see importMissing_). */
-const MI = { rows: [], label: '' };
+const MI = { rows: [], label: '', force: false };   // force: also import rows dated in a month whose payslips are already released
 function missingImport() {
+  MI.force = false;
   openDrawer(`<div class="row"><h2 style="margin:0">Import missing attendance</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
     <p class="muted">An Excel sheet with one row per shift: <b>name, EMP CODE, DATE, BRANCH, IN, OUT</b> (TOTAL optional). Each ticked row is added as a manual punch IN and OUT.
       <b>The sheet wins:</b> any other punch of that person from 30 min before the IN to 30 min after the OUT is replaced (kept in Review as rejected, so it can be restored).
@@ -1770,12 +1828,14 @@ async function miRead(f) {
 }
 function addDayYmd_(ymd) { return new Date(new Date(ymd + 'T00:00:00Z').getTime() + 864e5).toISOString().slice(0, 10); }
 async function miPreview() {
+  MI.rows.forEach(r => { if (r.srvErr) { r.bad = null; r.srvErr = false; r.on = true; } r.srv = null; });   // re-ask the server, e.g. after the released-months tick
   const out = $('#mi_out'), ok = MI.rows.filter(r => !r.bad);
   out.innerHTML = '<p class="muted">Checking against the punches already saved…</p>';
-  const res = ok.length ? await api({ action: 'importMissing', dryRun: true, label: $('#mi_label').value, rows: ok.map(r => ({ empId: r.empId, inT: r.inT, outT: r.outT, store: r.store, sheetName: r.sheetName })) }) : { rows: [] };
-  res.rows.forEach((x, k) => { const r = ok[x.k]; r.srv = x; if (x.error) { r.bad = x.error; r.on = false; } if (x.already) r.on = false; });
+  const res = ok.length ? await api({ action: 'importMissing', dryRun: true, force: MI.force, label: $('#mi_label').value, rows: ok.map(r => ({ empId: r.empId, inT: r.inT, outT: r.outT, store: r.store, sheetName: r.sheetName })) }) : { rows: [] };
+  res.rows.forEach((x, k) => { const r = ok[x.k]; r.srv = x; if (x.error) { r.bad = x.error; r.on = false; r.srvErr = true; } if (x.already) r.on = false; });
   miRender();
 }
+const miRelMonth = r => !!(r.date && (ST.D.releases || []).some(x => x.month === periodOf(r.date)));
 function miRender() {
   const out = $('#mi_out'), R = MI.rows, on = R.filter(r => r.on && !r.bad);
   const rep = on.reduce((s, r) => s + ((r.srv && r.srv.replace) || []).length, 0);
@@ -1785,13 +1845,16 @@ function miRender() {
       <div class="card kpi accent"><div class="l">Ticked to import</div><div class="v">${on.length}</div><div class="s">${on.reduce((s, r) => s + r.hours, 0).toFixed(1)} h</div></div>
       <div class="card kpi"><div class="l">App punches replaced</div><div class="v">${rep}</div></div>
       <div class="card kpi"><div class="l">Skipped</div><div class="v">${R.length - on.length}</div><div class="s">${R.filter(r => r.srv && r.srv.already).length} already imported</div></div></div>
+    ${MI.force || R.some(r => r.srvErr && /already released/.test(r.bad || '')) ? `<div class="note" style="margin-bottom:10px"><label><input type="checkbox" ${MI.force ? 'checked' : ''} onchange="MI.force=this.checked;miPreview()">
+      <b>Include rows in months already released</b> (${R.filter(miRelMonth).length} row(s))</label><div class="muted" style="margin-top:4px">Their payslips stay exactly as released and paid. The extra pay shows on that month's Payroll under
+      <b>Changed since release</b>, where you can pay it as arrears in the next month.</div></div>` : ''}
     <div class="row" style="margin-bottom:8px"><label><input type="checkbox" id="mi_issues" ${MI.onlyIssues ? 'checked' : ''} onchange="MI.onlyIssues=this.checked;miRender()"> Show only rows that need a look</label><div class="sp"></div>
       <button class="btn y" ${on.length ? '' : 'disabled'} onclick="miImport()">Import ${on.length} shift(s)</button></div>
     <div class="scroll"><table><thead><tr><th></th><th>Line</th><th>WAFF</th><th>Name</th><th>Date</th><th>IN</th><th>OUT</th><th class="num">Hours</th><th>Store</th><th>What happens</th></tr></thead><tbody>
     ${R.map((r, i) => ({ r, i })).filter(({ r }) => !MI.onlyIssues || r.bad || r.why.length || (r.srv && r.srv.replace.length) || !r.on).map(({ r, i }) => {
       const what = r.bad ? `<span class="tag t-bad">Skipped</span> ${esc(r.bad)}`
         : r.srv && r.srv.already ? '<span class="tag t-mute">Already imported</span>'
-        : (r.srv && r.srv.replace.length ? `Replaces ${r.srv.replace.map(p => `${p.type} ${tm(p.time)} <span class="muted">(${p.status.toLowerCase()})</span>`).join(', ')}` : 'Adds IN + OUT')
+        : (MI.force && miRelMonth(r) ? '<span class="tag t-warn">Released month</span> ' : '') + (r.srv && r.srv.replace.length ? `Replaces ${r.srv.replace.map(p => `${p.type} ${tm(p.time)} <span class="muted">(${p.status.toLowerCase()})</span>`).join(', ')}` : 'Adds IN + OUT')
           + r.why.map(w => `<div><span class="tag t-warn">Check</span> ${esc(w)}</div>`).join('');
       return `<tr${r.on ? '' : ' style="opacity:.6"'}><td><input type="checkbox" ${r.on ? 'checked' : ''} ${r.bad || (r.srv && r.srv.already) ? 'disabled' : ''} onchange="MI.rows[${i}].on=this.checked;miRender()"></td>
         <td class="muted">${r.line}</td><td>${esc(r.empId || r.idTxt)}</td><td>${esc(r.name || '')}${r.sheetName && r.name && miNorm(r.sheetName) !== miNorm(r.name) ? `<div class="muted">sheet: ${esc(r.sheetName)}</div>` : ''}</td>
@@ -1803,10 +1866,11 @@ async function miImport() {
   const on = MI.rows.filter(r => r.on && !r.bad), label = $('#mi_label').value.trim();
   if (!label) return toast('Enter a label', true);
   const rep = on.reduce((s, r) => s + ((r.srv && r.srv.replace) || []).length, 0);
-  if (!confirm(`Add ${on.length} shift(s) as manual punches${rep ? ' and replace ' + rep + ' app punch(es)' : ''}?`)) return;
+  const relN = on.filter(miRelMonth).length;
+  if (!confirm(`Add ${on.length} shift(s) as manual punches${rep ? ' and replace ' + rep + ' app punch(es)' : ''}?${relN ? `\n\n${relN} of them fall in a month already released — those payslips don't change; pay the difference as arrears from that month's Payroll.` : ''}`)) return;
   const btn = document.querySelector('#mi_out .btn.y'); if (btn) { btn.disabled = true; btn.textContent = 'Importing…'; }
   try {
-    const r = await act({ action: 'importMissing', label, rows: on.map(x => ({ empId: x.empId, inT: x.inT, outT: x.outT, store: x.store, sheetName: x.sheetName })) });
+    const r = await act({ action: 'importMissing', force: MI.force, label, rows: on.map(x => ({ empId: x.empId, inT: x.inT, outT: x.outT, store: x.store, sheetName: x.sheetName })) });
     const bad = (r.rows || []).filter(x => x.error);
     openDrawer(`<div class="row"><h2 style="margin:0">Missing attendance imported</h2><div class="sp"></div><button class="btn" onclick="closeDrawer()">Close</button></div>
       <p>${r.shifts} shift(s) added (${r.added} punches). ${r.replaced} app punch(es) replaced — they are in Review as rejected with the note “Replaced by ${esc(label)}”.</p>
