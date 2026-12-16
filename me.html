@@ -1058,8 +1058,18 @@ function fixSheet(day) {
     <div class="note hide" id="s-msg"></div>
     <div class="ans"><button class="btn btn-ghost" onclick="closeSheet()">Cancel</button><button class="btn btn-syrup" id="s-go" onclick="sendFix()">Send to manager</button></div>`);
 }
+// Staff often pick AM for PM (or the other way) on the phone's clock. A shift over 14 h or under 1 h is almost always that,
+// so ask before sending. Returns true to go ahead.
+function shiftOk_(inT, outT) {
+  const m = t => { const x = /^(\d{2}):(\d{2})/.exec(t || ''); return x ? +x[1] * 60 + +x[2] : null; };
+  const a = m(inT), b = m(outT); if (a == null || b == null) return true;
+  const h = ((b - a + 1440) % 1440) / 60; if (h >= 1 && h <= 14) return true;
+  const ap = v => (Math.floor(v / 60) % 12 || 12) + ':' + String(v % 60).padStart(2, '0') + (v < 720 ? ' AM' : ' PM');
+  return confirm(`${ap(a)} to ${ap(b)} is a ${h.toFixed(1)}-hour shift. Please check AM / PM.\nகாலை / மாலை (AM / PM) சரியா என்று பாருங்கள்.\n\nOK = send it like this · Cancel = fix the time`);
+}
 async function sendFix() {
   const data = { date: $('c-date').value, inT: $('c-in').value, outT: $('c-out').value, reason: $('c-why').value.trim() };
+  if (!shiftOk_(data.inT, data.outT)) return;
   $('s-go').disabled = true;
   try { await api({ action: 'staffRequest', id: U.id, pin: U.pin, kind: 'CORRECTION', data }); sheetMsg('ok', 'Sent. Your manager will review it.'); setTimeout(async () => { closeSheet(); await load(U.D.month); }, 900); }
   catch (e) { sheetMsg('bad', e.message); $('s-go').disabled = false; }

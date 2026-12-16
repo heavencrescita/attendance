@@ -1676,6 +1676,23 @@ function reviewRequest_(p) {
   if ((q.kind === 'MISSED_PUNCHOUT' || q.kind === 'PETTY_CASH' || q.kind === 'FACE_RESET' || q.kind === 'PROFILE') && who.role !== 'hr')
     throw new Error('Only Sarah (HR admin) can review a ' + (q.kind === 'PETTY_CASH' ? 'petty cash expense' : q.kind === 'FACE_RESET' ? 'face photo reset' : q.kind === 'PROFILE' ? 'details update' : 'missed punch-out'));
   const ok = p.decision === 'APPROVE'; const d = JSON.parse(q.data || '{}');
+  // Staff often pick AM for PM (or the other way) on the phone's time picker. HR can approve with corrected times
+  // (p.inT / p.outT, "HH:mm"); the request keeps what staff typed in d.was, and the employee sees the change in the note.
+  let fixedNote = '';
+  if (ok && (q.kind === 'CORRECTION' || q.kind === 'MISSED_PUNCHOUT') && (p.inT || p.outT)) {
+    const hm = v => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v || ''));
+    if ((p.inT && !hm(p.inT)) || (p.outT && !hm(p.outT))) throw new Error('Times must be HH:MM');
+    if (p.inT && q.kind !== 'CORRECTION') throw new Error('Only the finish time can be changed on a missed punch-out');
+    const was = { inT: q.kind === 'CORRECTION' ? d.inT : String(d.inTime || '').slice(11, 16), outT: d.outT };
+    if (p.inT && p.inT !== d.inT) d.inT = p.inT;
+    if (p.outT && p.outT !== d.outT) d.outT = p.outT;
+    const now = { inT: q.kind === 'CORRECTION' ? d.inT : was.inT, outT: d.outT };
+    if (now.inT !== was.inT || now.outT !== was.outT) {
+      d.was = was; d.fixedBy = who.user;
+      q.data = JSON.stringify(d);
+      fixedNote = 'Times changed from ' + was.inT + '–' + was.outT + ' to ' + now.inT + '–' + now.outT + '. ';
+    }
+  }
   if (q.kind === 'PAY_QUERY' && !String(p.note || '').trim()) throw new Error('Write a reply to the employee — they see it in My BWC');
   if (ok && q.kind === 'PROFILE') {
     const emps = rows_('Employees'); const k = emps.findIndex(r => r.id === q.empId);
@@ -1690,7 +1707,7 @@ function reviewRequest_(p) {
   if (ok && (q.kind === 'CORRECTION' || q.kind === 'MISSED_PUNCHOUT')) {
     const w = correctionWindow_(q);
     if (w.long) throw new Error('This works out to a ' + ((w.outEp - w.inEp) / 3600000).toFixed(1) + ' h shift (' + iso_(new Date(w.inEp)).slice(5, 16).replace('T', ' ') + ' → ' +
-      iso_(new Date(w.outEp)).slice(5, 16).replace('T', ' ') + ') — probably a typo in the times. Reject it and add the right punches with "+ Add a manual punch".');
+      iso_(new Date(w.outEp)).slice(5, 16).replace('T', ' ') + ') — probably an AM/PM mistake. Correct the times on the request and approve again.');
     const lock = LockService.getScriptLock(); lock.waitLock(20000);
     try {
       if (q.kind === 'CORRECTION') supersedePunches_(q.empId, w.from, w.to, w.keep, 'Superseded by ' + q.kind + ' ' + q.requestId, who.user);
@@ -1711,8 +1728,9 @@ function reviewRequest_(p) {
     if (k < 0) throw new Error('Employee not found');
     updateObj_('Employees', k, { faceDescriptor: '', faceEnrolledAt: '', faceEnrolledBy: '', faceSelfieId: '' });
   }
-  updateObj_('Requests', i, { status: ok ? 'APPROVED' : 'REJECTED', decidedBy: who.user, decidedAt: iso_(new Date()), decisionNote: String(p.note || '') });
-  audit_(who.user, 'reviewRequest', q.requestId + ' ' + (ok ? 'APPROVED' : 'REJECTED'));
+  updateObj_('Requests', i, Object.assign({ status: ok ? 'APPROVED' : 'REJECTED', decidedBy: who.user, decidedAt: iso_(new Date()), decisionNote: fixedNote + String(p.note || '') },
+    fixedNote ? { data: q.data } : {}));
+  audit_(who.user, 'reviewRequest', q.requestId + ' ' + (ok ? 'APPROVED' : 'REJECTED') + (fixedNote ? ' · ' + fixedNote : ''));
   return { ok: true };
 }
 // Approves every PENDING FACE_RESET request in one shot — same effect per request as the FACE_RESET

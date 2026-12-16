@@ -135,6 +135,16 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   holds `[yyyy-mm]`, and adds the rest as `ARREARS` additions in the next month. Lower-than-paid rows are listed, never deducted.
 - Both are hidden unless `D.role === 'admin'`; `importMissing_` refuses `force` from any other role (backend check, v43).
 
+## Request times + bulk approve (2026-12-16, backend v44)
+- `reviewRequest_` takes optional `inT` / `outT` ("HH:mm") when approving a CORRECTION (MISSED_PUNCHOUT: `outT` only): the request's
+  data keeps what staff typed in `was` + `fixedBy`, and the decision note starts "Times changed from … to …" (staff see it).
+- Admin Staff requests: each attendance card has IN/OUT time fields and the hours (`reqTimes_`); a shift outside 1–14 h is flagged
+  "AM/PM mistake?" with a one-tap fix (flip AM/PM on OUT, then IN, then both; nearest 9 h within 3–13 h). "Approve all that look right"
+  (`bulkOk_` → `bulkApprove`) approves, one call each, the requests this login may decide with 1–14 h and no second request that day.
+  Cards for a released month say "<month> is released → arrears".
+- Staff forms (index.html wrong-punch + missed punch-out + forgot-IN, me.html correction): `shiftOk_` asks "check AM / PM" before
+  sending a shift over 14 h or under 1 h (forgot-IN: over 14 h ago).
+
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
   use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side

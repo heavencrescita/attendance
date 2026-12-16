@@ -600,11 +600,21 @@ function renderShifts() {
       return `<div class="sitem"><div class="row"><b>${dLab(s.date)} · ${s.start}–${s.end}</b>${tag}</div><small>${escH(s.store)} · ${s.hours} h${s.note ? ' · ' + escH(s.note) : ''}</small>${body}<div class="err" id="e-${s.shiftId}"></div></div>`;
     }).join('');
 }
+// Staff often pick AM for PM (or the other way) on the phone's clock. A shift over 14 h or under 1 h is almost always that,
+// so ask before sending. Returns true to go ahead.
+function shiftOk_(inT, outT) {
+  const m = t => { const x = /^(\d{2}):(\d{2})/.exec(t || ''); return x ? +x[1] * 60 + +x[2] : null; };
+  const a = m(inT), b = m(outT); if (a == null || b == null) return true;
+  const h = ((b - a + 1440) % 1440) / 60; if (h >= 1 && h <= 14) return true;
+  const ap = v => (Math.floor(v / 60) % 12 || 12) + ':' + String(v % 60).padStart(2, '0') + (v < 720 ? ' AM' : ' PM');
+  return confirm(`${ap(a)} to ${ap(b)} is a ${h.toFixed(1)}-hour shift. Please check AM / PM.\nகாலை / மாலை (AM / PM) சரியா என்று பாருங்கள்.\n\nOK = send it like this · Cancel = fix the time`);
+}
 async function sendMissed() {
   err('e-missed');
   const outT = $('m-out').value, why = $('m-why').value.trim();
   if (!outT) return err('e-missed', 'Pick the time you left · நேரத்தைத் தேர்ந்தெடுக்கவும்');
   if (why.length < 5) return err('e-missed', 'Tell Sarah what happened · என்ன நடந்தது என்று எழுதவும்');
+  if (S.missed && !shiftOk_(String(S.missed.time).slice(11, 16), outT)) return;
   try {
     await api({ action: 'staffRequest', id: S.id, pin: S.pin, kind: 'MISSED_PUNCHOUT', data: { outT, reason: why } });
     $('missedMsg').textContent = 'Sent to Sarah for approval. You can carry on punching in as usual.';
@@ -617,6 +627,7 @@ async function sendCorrection() {
   if (!date) return err('e-wrong', 'Pick the day · நாளைத் தேர்ந்தெடுக்கவும்');
   if (!inT || !outT) return err('e-wrong', 'Enter both times · இரண்டு நேரங்களையும் உள்ளிடவும்');
   if (why.length < 5) return err('e-wrong', 'Tell Sarah what happened · என்ன நடந்தது என்று எழுதவும்');
+  if (!shiftOk_(inT, outT)) return;
   try {
     await api({ action: 'staffRequest', id: S.id, pin: S.pin, kind: 'CORRECTION', data: { date, inT, outT, reason: why } });
     document.getElementById('wrongForm').innerHTML = '<b>Sent to Sarah for approval.</b> You can carry on punching as usual in the meantime.';
@@ -686,6 +697,7 @@ function useForgot() {
   let st = new Date(today + 'T' + t + ':00+05:30').getTime(); if (st >= now) st -= 864e5;
   const h = (now - st) / 3600000;
   if (h > 20) return err('e-forgot', `That is ${h.toFixed(0)} hours ago — check the time · நேரத்தை சரிபார்க்கவும்`);
+  if (h > 14 && !confirm(`That is ${h.toFixed(1)} hours ago. Please check AM / PM.\nகாலை / மாலை (AM / PM) சரியா என்று பாருங்கள்.\n\nOK = it's right · Cancel = fix the time`)) return;
   S.forgotIn = true; S.startT = t; S.next = 'OUT';
   $('forgotForm').classList.add('hide'); $('forgotLink').classList.remove('hide');
   $('forgotLink').innerHTML = 'Cancel — I am starting work now<br><span class="muted" style="font-weight:400">ரத்து — இப்போது வேலை தொடங்குகிறேன்</span>';
