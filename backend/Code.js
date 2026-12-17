@@ -80,9 +80,9 @@ const SHEETS = {
   // it was shared; `detail` is JSON with the breakdown), and one DraftShares row per month. Sharing again replaces both.
   PayDrafts: ['month', 'empId', 'name', 'net', 'base', 'ot', 'ded', 'add', 'days', 'hrs', 'detail', 'sharedAt'],
   DraftShares: ['month', 'sharedAt', 'sharedBy', 'checkBy', 'count', 'note'],
-  // Complaint talks. ComplaintTalks is written ONLY by the Stock recon app (ComplaintTalksServer.gs): one row per person the
-  // manager says they spoke to about that day's customer complaints. TalkReplies is written ONLY here, from My BWC.
-  ComplaintTalks: ['talkId', 'empId', 'round', 'store', 'workDay', 'manager', 'toldAt', 'items', 'fix', 'refund'],
+  // Complaint talks. ComplaintTalks is written ONLY by the Stock recon app (ComplaintTalksServer.gs): one row per person who
+  // was on shift (kind 'new', round 0), and one more each time the manager says they spoke ('spoke') or closed it ('closed'). TalkReplies is written ONLY here, from My BWC.
+  ComplaintTalks: ['talkId', 'empId', 'round', 'store', 'workDay', 'manager', 'toldAt', 'items', 'fix', 'refund', 'kind', 'message'],
   TalkReplies: ['talkId', 'empId', 'round', 'answer', 'note', 'at']
 };
 const DEFAULT_CONFIG = { goodAccuracyM: 50, defaultRadiusM: 50, halfDayHrs: 4, weekOffsPerMonth: 4, otMultiplier: 1, maxCaptureAccM: 30 };
@@ -420,27 +420,35 @@ const PAY_TOPICS_ = { DAYS: 'days or hours', DEDUCTION: 'a deduction', RATE: 'pa
 const monthName_ = m => Utilities.formatDate(new Date(m + '-15T12:00:00+05:30'), TZ, 'MMMM yyyy');
 // What a staff member should know about at login: tries that did not save, punches waiting on (or turned down by) HR,
 // days with a missing IN/OUT, and requests. Shown on the punch page and in My BWC. Never blocks anything.
-// Complaint talks of one person: the newest round of each, waiting ones first, then those answered in the last TALK_DAYS days.
-const TALK_DAYS = 30;
+// Complaint talks of one person: the newest row of each, waiting ones first, then those answered in the last TALK_DAYS days.
+// kind: 'new' = complaints of a shift, not talked about yet (the person can write their side, up to TALK_SAYS times), 'spoke', 'closed'.
+const TALK_DAYS = 30, TALK_SAYS = 5;
 function talksFor_(empId) {
   const since = addDays_(today_(), -TALK_DAYS), by = {}, rep = {};
-  rows_('ComplaintTalks').filter(r => r.empId === empId && String(r.toldAt).slice(0, 10) >= since).forEach(r => { const o = by[r.talkId]; if (!o || Number(r.round) >= Number(o.round)) by[r.talkId] = r; });
+  rows_('ComplaintTalks').filter(r => r.empId === empId && String(r.toldAt).slice(0, 10) >= since).forEach(r => { const o = by[r.talkId]; if (!o || (Number(r.round) || 0) >= (Number(o.round) || 0)) by[r.talkId] = r; });
   if (!Object.keys(by).length) return [];
-  rows_('TalkReplies').filter(r => r.empId === empId).forEach(r => { rep[r.talkId + '|' + r.round] = r; });
+  const said = {};
+  rows_('TalkReplies').filter(r => r.empId === empId).forEach(r => { if (r.answer === 'SAY') (said[r.talkId] = said[r.talkId] || []).push(String(r.note).replace(/^'/, '')); else rep[r.talkId + '|' + r.round] = r; });
   return Object.keys(by).map(k => {
     const r = by[k], a = rep[k + '|' + r.round]; let items = []; try { items = JSON.parse(r.items); } catch (e) {}
-    return { talkId: r.talkId, round: Number(r.round) || 1, store: r.store, workDay: String(r.workDay).slice(0, 10), manager: r.manager, toldAt: r.toldAt, items, fix: r.fix, refund: Number(r.refund) || 0, answer: a ? a.answer : '', note: a ? a.note : '' };
+    const kind = r.kind || 'spoke';
+    return { talkId: r.talkId, kind, message: r.message || '', said: said[k] || [], round: Number(r.round) || (kind === 'new' ? 0 : 1), store: r.store, workDay: String(r.workDay).slice(0, 10), manager: r.manager, toldAt: r.toldAt, items, fix: r.fix, refund: Number(r.refund) || 0, answer: a ? a.answer : '', note: a ? a.note : '' };
   }).sort((a, b) => (a.answer ? 1 : 0) - (b.answer ? 1 : 0) || (a.workDay < b.workDay ? 1 : -1));
 }
 // p = {talkId, round, answer: YES | NO | DISAGREE, note}. One answer per round; a new talk by the manager is a new round.
+// answer SAY = the person's own words before the manager has talked to them.
 function talkReply_(p) {
   const emp = checkPin_(p.id, p.pin), answer = String(p.answer || ''), note = String(p.note || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 300);
-  if (['YES', 'NO', 'DISAGREE'].indexOf(answer) < 0) throw new Error('Pick an answer');
+  if (['YES', 'NO', 'DISAGREE', 'SAY'].indexOf(answer) < 0) throw new Error('Pick an answer');
   if (answer === 'DISAGREE' && note.length < 5) throw new Error('Write what you do not agree with, in a few words.');
+  if (answer === 'SAY' && note.length < 3) throw new Error('Write your message first.');
   const lock = LockService.getScriptLock(); lock.waitLock(20000);
   try {
     const t = talksFor_(emp.id).filter(x => x.talkId === String(p.talkId) && x.round === Number(p.round))[0];
     if (!t) throw new Error('That talk is no longer on your list. Close My BWC and sign in again.');
+    if ((answer === 'SAY') !== (t.kind === 'new') || t.kind === 'closed') throw new Error('This talk has changed. Close My BWC and sign in again.');
+    if (answer === 'SAY' && t.said.indexOf(note) >= 0) return { ok: true, talks: talksFor_(emp.id) };   // a second tap adds nothing
+    if (answer === 'SAY' && t.said.length >= TALK_SAYS) throw new Error('You have sent ' + TALK_SAYS + ' messages about this. Please speak to your manager.');
     if (t.answer && t.answer !== answer) throw new Error('You have already answered this one.');
     if (!t.answer) appendObj_('TalkReplies', { talkId: t.talkId, empId: emp.id, round: String(t.round), answer, note: /^[=+\-@]/.test(note) ? "'" + note : note, at: iso_(new Date()).slice(0, 16).replace('T', ' ') });
   } finally { lock.releaseLock(); }
@@ -510,8 +518,9 @@ function alerts_(empId) {
   });
   // 8. A complaint talk to confirm. Never allowed to stop a sign-in or a punch.
   try {
-    const tk = talksFor_(empId).filter(t => !t.answer);
+    const all = talksFor_(empId), tk = all.filter(t => t.kind === 'spoke' && !t.answer), fresh = all.filter(t => t.kind === 'new' && !t.said.length && String(t.toldAt).slice(0, 10) >= addDays_(today_(), -3));
     if (tk.length) out.push({ level: 'wait', kind: 'TALK', text: 'Did your manager talk to you about the customer complaints of ' + tk.slice(0, 2).map(t => Utilities.formatDate(new Date(t.workDay + 'T12:00:00+05:30'), TZ, 'dd MMM')).join(' and ') + (tk.length > 2 ? ' and ' + (tk.length - 2) + ' more' : '') + '? Please answer in My BWC.' });
+    if (fresh.length) out.push({ level: 'info', kind: 'TALK_NEW', text: 'There ' + (fresh.length === 1 ? 'is a day' : 'are ' + fresh.length + ' days') + ' with customer complaints from your shift. See them in My BWC.' });
   } catch (e) { console.warn('complaint talks: ' + e.message); }
   const rank = { bad: 0, wait: 1, info: 2 };
   return out.sort((a, b) => rank[a.level] - rank[b.level] || String(a.date || '').localeCompare(String(b.date || ''))).slice(0, 10);

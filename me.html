@@ -109,7 +109,7 @@ main{max-width:560px;margin:0 auto;padding:18px 16px calc(96px + env(safe-area-i
 .cell.attn::before{content:"";position:absolute;left:3px;top:3px;width:7px;height:7px;border-radius:50%;background:#e0452b;box-shadow:0 0 0 1.5px #fff}
 .lg-pend{background:repeating-linear-gradient(135deg,#b77d2b 0 3px,#e0a33a 3px 6px)}
 .pnote{font-size:14px}.pnote.wait div:last-child{color:#9a6500}.pnote.fix div:last-child{color:#b3261e}.pnote.info div:last-child{color:var(--muted)}
-.talki{padding:9px 0;border-top:1px solid var(--line);font-size:15px;line-height:1.4;overflow-wrap:anywhere}.talki .muted{font-size:13.5px}.talkb{display:grid;gap:8px;margin-top:14px}.talkb .btn{width:100%;min-height:48px;white-space:normal;flex-direction:column;gap:2px;line-height:1.3;padding-top:8px;padding-bottom:8px}.talkb .ta{display:block;color:inherit;opacity:.8}.talkold summary{cursor:pointer;font-weight:700;min-height:28px}
+.talki{padding:9px 0;border-top:1px solid var(--line);font-size:15px;line-height:1.4;overflow-wrap:anywhere}.talki .muted{font-size:13.5px}.talkd{margin-top:14px;padding-top:12px;border-top:2px solid var(--line)}.talkd h3{margin:0 0 6px;font-size:16px}.talkd textarea{width:100%;box-sizing:border-box;margin-top:10px}.talkb{display:grid;gap:8px;margin-top:14px}.talkb .btn{width:100%;min-height:48px;white-space:normal;flex-direction:column;gap:2px;line-height:1.3;padding-top:8px;padding-bottom:8px}.talkb .ta{display:block;color:inherit;opacity:.8}.talkold summary{cursor:pointer;font-weight:700;min-height:28px}
 .attn .it{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--line);font-size:14.5px;line-height:1.4}.attn .it:first-of-type{border-top:0}
 .attn .it i{flex:none;width:9px;height:9px;border-radius:50%;margin-top:6px;background:var(--muted)}.attn .it.bad i{background:var(--bad)}.attn .it.wait i{background:var(--warn)}
 .attn .it .btn{flex:none;padding:6px 12px;font-size:13px;margin-left:auto}
@@ -793,7 +793,7 @@ function home() {
 // Sent by the server at every sign-in (alerts_ in Code.gs): tries that did not save, punches waiting on or turned down by
 // HR, days missing an IN or OUT, and requests. The same list shows on the punch page after login.
 function attention() {
-  const A = (U.D.alerts || []).filter(a => a.kind !== 'TALK'); if (!A.length) return '';   // talks have their own cards below
+  const A = (U.D.alerts || []).filter(a => a.kind !== 'TALK' && a.kind !== 'TALK_NEW'); if (!A.length) return '';   // talks have their own cards below
   return `<div class="panel attn" style="border-color:var(--bad)"><h2 style="margin:0 0 2px">Needs your attention</h2><div class="ta" style="margin-bottom:6px">கவனிக்க வேண்டியவை</div>
     ${A.map(a => `<div class="it ${a.level}"><i></i><div>${esc(a.text)}</div>${(a.kind === 'DRAFT' || a.kind === 'PAY_ANSWER') && a.month ? `<button class="btn btn-quiet" onclick="openSlip('${a.month}')">${a.kind === 'DRAFT' ? 'Check it' : 'View'}</button>` : a.date && /^(NOT_SAVED|REJECTED|MISSING_OUT|OUT_NO_IN|REQ_REJECTED)$/.test(a.kind) ? `<button class="btn btn-quiet" onclick="attnGo('${a.date}')">${periodOf(a.date) === U.D.month ? 'See day' : 'Report'}</button>` : a.kind === 'REQ_PENDING' ? `<button class="btn btn-quiet" onclick="go('me')">View</button>` : a.date && periodOf(a.date) === U.D.month ? `<button class="btn btn-quiet" onclick="attnGo('${a.date}')">See day</button>` : ''}</div>`).join('')}</div>`;
 }
@@ -801,14 +801,29 @@ function attention() {
 const TALK_CAT = { Missing: 'Missing item', Wrong: 'Wrong item', Quality: 'Food quality', Packaging: 'Packaging', Quantity: 'Quantity', Delayed: 'Late delivery', Stock: 'Out of stock', Other: 'Other complaint' };
 const TALK_ANS = { YES: 'You said: yes, we discussed it', NO: 'You said: nobody spoke to me', DISAGREE: 'You said: I do not agree' };
 function talks() {
-  const L = U.D.talks || [], W = L.filter(t => !t.answer), A = L.filter(t => t.answer);
-  return W.map(talkCard).join('') + (A.length ? `<details class="panel talkold"><summary>Complaint talks you answered (${A.length})</summary>${A.map(t => `<div class="ln"><div class="k">${dayLbl(t.workDay)}, ${esc(t.store)}</div><div class="v" style="font-size:14px">${TALK_ANS[t.answer] || ''}</div></div>`).join('')}</details>` : '');
+  const L = U.D.talks || [], N = L.filter(t => t.kind === 'new'), W = L.filter(t => t.kind !== 'new' && t.kind !== 'closed' && !t.answer), A = L.filter(t => t.kind === 'closed' || t.kind !== 'new' && t.answer);
+  return W.map(talkCard).join('') + talkNew(N) + (A.length ? `<details class="panel talkold"><summary>Complaint talks that are closed (${A.length})</summary>${A.map(t => `<div class="ln"><div class="k">${dayLbl(t.workDay)}, ${esc(t.store)}</div><div class="v" style="font-size:14px">${t.kind === 'closed' ? 'Not the store\'s mistake' : TALK_ANS[t.answer] || ''}</div></div>`).join('')}</details>` : '');
+}
+const talkItems = t => t.items.map(i => `<div class="talki"><b>${esc((i.cat || []).map(c => TALK_CAT[c] || c).join(' and '))}</b>${i.it ? ': ' + esc(i.it) : ''}<div class="muted">${esc(i.p)}, ${(h => ((+h.slice(0, 2) % 12) || 12) + h.slice(2) + (+h.slice(0, 2) < 12 ? ' am' : ' pm'))(String(i.at).slice(11, 16))}${i.cause ? ' · ' + esc(i.cause) : ''}</div></div>`).join('');
+const talkSaid = t => t.said && t.said.length ? `<div class="talki">${t.said.map(x => `<div><b>You wrote:</b> ${esc(x)}</div>`).join('')}</div>` : '';
+// Complaints of the person's own shifts, before the manager has talked to them: they can read them and write their side.
+function talkNew(L) {
+  if (!L.length) return '';
+  const O = U.tk || {};
+  return `<div class="panel"><h2 style="margin:0 0 2px">Customer complaints from your shifts</h2><div class="ta">உங்கள் ஷிஃப்டில் வந்த வாடிக்கையாளர் புகார்கள்</div>
+    <p class="lead" style="margin:8px 0">Your manager will talk to you about these. You can write to them first.</p>
+    ${L.map(t => { const open = O.id === t.talkId; return `<div class="talkd"><h3>${dayLbl(t.workDay)}, ${esc(t.store)}</h3>${talkItems(t)}${t.refund ? `<p class="muted" style="margin:0;font-size:14px">Refunded to customers: ${rs(t.refund)}. Not a deduction from your pay. <span class="ta">உங்கள் சம்பளத்தில் பிடித்தம் இல்லை.</span></p>` : ''}${talkSaid(t)}
+      ${open ? `<textarea id="tk-note" rows="3" maxlength="300" aria-label="Your message to your manager" placeholder="What happened? What would help?">${esc(O.note || '')}</textarea><div class="ans"><button class="btn btn-ghost" onclick="U.tk=null;render()">Back</button><button class="btn btn-syrup" id="tk-send" onclick="talkSend('${esc(t.talkId)}','SAY')">Send</button></div>`
+        : (t.said || []).length < 5 ? `<button class="btn btn-ghost wide" style="margin-top:10px" onclick="talkOpen('${esc(t.talkId)}','SAY')">${(t.said || []).length ? 'Write again' : 'Write to my manager'} <span class="ta">மேலாளருக்கு எழுதுங்கள்</span></button>` : ''}
+      <div class="note bad ${open && O.err ? '' : 'hide'}" role="alert">${esc(O.err || '')}</div></div>`; }).join('')}
+    <p class="muted" style="margin:12px 0 0;font-size:13px">You see these because you were on shift. It does not mean the mistake was yours. Your manager and the office can read what you write. <span class="ta">நீங்கள் ஷிஃப்டில் இருந்ததால் இவை காட்டப்படுகின்றன. தவறு உங்களுடையது என்று பொருள் அல்ல.</span></p></div>`;
 }
 function talkCard(t) {
-  const O = U.tk || {}, open = O.id === t.talkId, n = t.items.length, time = h => ((+h.slice(0, 2) % 12) || 12) + h.slice(2) + (+h.slice(0, 2) < 12 ? ' am' : ' pm');
+  const O = U.tk || {}, open = O.id === t.talkId, n = t.items.length;
   return `<div class="panel" style="border-color:var(--syrup)"><h2 style="margin:0 0 2px">Did your manager talk to you about ${n === 1 ? 'this complaint' : 'these ' + n + ' complaints'}?</h2><div class="ta">இந்த புகார் பற்றி உங்கள் மேலாளர் உங்களிடம் பேசினாரா?</div>
     <p class="lead" style="margin:8px 0">${dayLbl(t.workDay)}, ${esc(t.store)}. ${esc(t.manager)} says they spoke to you about it.</p>
-    ${t.items.map(i => `<div class="talki"><b>${esc((i.cat || []).map(c => TALK_CAT[c] || c).join(' and '))}</b>${i.it ? ': ' + esc(i.it) : ''}<div class="muted">${esc(i.p)}, ${time(String(i.at).slice(11, 16))}${i.cause ? ' · ' + esc(i.cause) : ''}</div></div>`).join('')}
+    ${talkItems(t)}${talkSaid(t)}
+    ${t.message ? `<p style="margin:10px 0 0"><b>${esc(t.manager)} wrote:</b> ${esc(t.message)}</p>` : ''}
     ${t.fix ? `<p style="margin:10px 0 0"><b>From now on:</b> ${esc(t.fix)}</p>` : ''}
     ${t.refund ? `<p class="muted" style="margin:10px 0 0;font-size:14px">Refunded to customers on these orders: ${rs(t.refund)}. This is for information only. It is not a deduction from your pay. <span class="ta">இது தகவலுக்கு மட்டுமே. உங்கள் சம்பளத்தில் பிடித்தம் இல்லை.</span></p>` : ''}
     ${open ? `<textarea id="tk-note" rows="3" maxlength="300" aria-label="${O.ans === 'NO' ? 'Anything to add? (optional)' : 'What do you not agree with?'}" placeholder="${O.ans === 'NO' ? 'Anything to add? (optional)' : 'What do you not agree with?'}">${esc(O.note || '')}</textarea><div class="ans"><button class="btn btn-ghost" onclick="U.tk=null;render()">Back</button><button class="btn btn-syrup" id="tk-send" onclick="talkSend('${esc(t.talkId)}','${O.ans}')">Send</button></div>`
@@ -820,6 +835,7 @@ function talkOpen(id, ans) { U.tk = { id, ans, note: '' }; render(); const t = $
 async function talkSend(id, ans) {
   const t = (U.D.talks || []).find(x => x.talkId === id); if (!t || U.tkBusy) return;
   const note = ans === 'YES' ? '' : (($('tk-note') || {}).value || '').trim();
+  if (ans === 'SAY' && note.length < 3) { U.tk = { id, ans, note, err: 'Write your message first.' }; return render(); }
   if (ans === 'DISAGREE' && note.length < 5) { U.tk = { id, ans, note, err: 'Write what you do not agree with, in a few words.' }; return render(); }
   U.tkBusy = true; document.querySelectorAll('.talkb button,.ans button').forEach(b => { b.disabled = true; });
   try { const r = await api({ action: 'talkReply', id: U.id, pin: U.pin, talkId: id, round: t.round, answer: ans, note }); U.D.talks = r.talks; U.tk = null; }
