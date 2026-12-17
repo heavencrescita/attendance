@@ -20,7 +20,7 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **44**, deployed 2026-12-16 (approve staff requests with corrected times — see below). v43: released-month attendance import admin-only. v42: draft payslips + pay queries. v41: pay revisions
+5. Current production version: **45**, deployed 2026-12-17 (complaint talks — see below). v44: approve staff requests with corrected times. v43: released-month attendance import admin-only. v42: draft payslips + pay queries. v41: pay revisions
    with effective dates, missing-attendance sheet import. v40: punch attempt log, Trace, login reminders, one shift per work day. v39: forgot-IN punch, release check, handover in My BWC. v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
@@ -145,14 +145,13 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
 - Staff forms (index.html wrong-punch + missed punch-out + forgot-IN, me.html correction): `shiftOk_` asks "check AM / PM" before
   sending a shift over 14 h or under 1 h (forgot-IN: over 14 h ago).
 
-## Complaint talks (backend v45, NOT DEPLOYED YET)
+## Complaint talks (backend v45, deployed 2026-12-17)
 - The Stock recon app (separate project) writes one row per person to the tab `ComplaintTalks` when a manager says they spoke
   to them about a day's customer complaints. This app only reads that tab and writes the answers to `TalkReplies`.
   Never write to `ComplaintTalks` here; the columns of both tabs are checked by a test in the stock app's project.
 - `talksFor_` (in `portal_`), `talkReply_` (YES / NO / DISAGREE, one answer per round), reminder kind `TALK` in `alerts_`.
   A failure here must never stop a sign-in or a punch. `me.html`: `talks()`, `talkCard()`. Test: `node backend-test-talks.js`.
 - The refund shown is information, not a deduction. "Yes" means it was discussed, not that the person agrees to pay.
-- Ship the backend and pages here before the stock app's v135.
 
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
