@@ -79,7 +79,11 @@ const SHEETS = {
   // Draft payslips shared with staff to check before the final release: one row per person (the figures admin showed when
   // it was shared; `detail` is JSON with the breakdown), and one DraftShares row per month. Sharing again replaces both.
   PayDrafts: ['month', 'empId', 'name', 'net', 'base', 'ot', 'ded', 'add', 'days', 'hrs', 'detail', 'sharedAt'],
-  DraftShares: ['month', 'sharedAt', 'sharedBy', 'checkBy', 'count', 'note']
+  DraftShares: ['month', 'sharedAt', 'sharedBy', 'checkBy', 'count', 'note'],
+  // Complaint talks. ComplaintTalks is written ONLY by the Stock recon app (ComplaintTalksServer.gs): one row per person the
+  // manager says they spoke to about that day's customer complaints. TalkReplies is written ONLY here, from My BWC.
+  ComplaintTalks: ['talkId', 'empId', 'round', 'store', 'workDay', 'manager', 'toldAt', 'items', 'fix', 'refund'],
+  TalkReplies: ['talkId', 'empId', 'round', 'answer', 'note', 'at']
 };
 const DEFAULT_CONFIG = { goodAccuracyM: 50, defaultRadiusM: 50, halfDayHrs: 4, weekOffsPerMonth: 4, otMultiplier: 1, maxCaptureAccM: 30 };
 
@@ -111,7 +115,7 @@ const ACTIONS = {
   managerStatus: managerStatus_, storeCapture: storeCapture_, unlockStore: unlockStore_, importMonth: importMonth_,
   planWeek: planWeek_, planSave: planSave_, planCancel: planCancel_, planNotify: planNotify_,
   staffShifts: staffShifts_, staffRespond: staffRespond_,
-  portal: portal_, staffRequest: staffRequest_, staffPin: staffPin_, reviewRequest: reviewRequest_, setBank: setBank_, testAccount: testAccount_, releaseMonth: releaseMonth_,
+  portal: portal_, staffRequest: staffRequest_, staffPin: staffPin_, talkReply: talkReply_, reviewRequest: reviewRequest_, setBank: setBank_, testAccount: testAccount_, releaseMonth: releaseMonth_,
   forceFaceReenroll: forceFaceReenroll_, bulkApproveFaceResets: bulkApproveFaceResets_,
     complaintTurn: complaintTurn_, complaintSubmit: complaintSubmit_, complaints: complaints_, resolveComplaint: resolveComplaint_, analyzeComplaints: analyzeComplaints_, cleanupDuplicatePunches: cleanupDuplicatePunches_, flagPunchesReview: flagPunchesReview_, faceCheckFailure: faceCheckFailure_, faceFailures: faceFailures_, approvePunches: approvePunches_
 };
@@ -416,6 +420,32 @@ const PAY_TOPICS_ = { DAYS: 'days or hours', DEDUCTION: 'a deduction', RATE: 'pa
 const monthName_ = m => Utilities.formatDate(new Date(m + '-15T12:00:00+05:30'), TZ, 'MMMM yyyy');
 // What a staff member should know about at login: tries that did not save, punches waiting on (or turned down by) HR,
 // days with a missing IN/OUT, and requests. Shown on the punch page and in My BWC. Never blocks anything.
+// Complaint talks of one person: the newest round of each, waiting ones first, then those answered in the last TALK_DAYS days.
+const TALK_DAYS = 30;
+function talksFor_(empId) {
+  const since = addDays_(today_(), -TALK_DAYS), by = {}, rep = {};
+  rows_('ComplaintTalks').filter(r => r.empId === empId && String(r.toldAt).slice(0, 10) >= since).forEach(r => { const o = by[r.talkId]; if (!o || Number(r.round) >= Number(o.round)) by[r.talkId] = r; });
+  if (!Object.keys(by).length) return [];
+  rows_('TalkReplies').filter(r => r.empId === empId).forEach(r => { rep[r.talkId + '|' + r.round] = r; });
+  return Object.keys(by).map(k => {
+    const r = by[k], a = rep[k + '|' + r.round]; let items = []; try { items = JSON.parse(r.items); } catch (e) {}
+    return { talkId: r.talkId, round: Number(r.round) || 1, store: r.store, workDay: String(r.workDay).slice(0, 10), manager: r.manager, toldAt: r.toldAt, items, fix: r.fix, refund: Number(r.refund) || 0, answer: a ? a.answer : '', note: a ? a.note : '' };
+  }).sort((a, b) => (a.answer ? 1 : 0) - (b.answer ? 1 : 0) || (a.workDay < b.workDay ? 1 : -1));
+}
+// p = {talkId, round, answer: YES | NO | DISAGREE, note}. One answer per round; a new talk by the manager is a new round.
+function talkReply_(p) {
+  const emp = checkPin_(p.id, p.pin), answer = String(p.answer || ''), note = String(p.note || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 300);
+  if (['YES', 'NO', 'DISAGREE'].indexOf(answer) < 0) throw new Error('Pick an answer');
+  if (answer === 'DISAGREE' && note.length < 5) throw new Error('Write what you do not agree with, in a few words.');
+  const lock = LockService.getScriptLock(); lock.waitLock(20000);
+  try {
+    const t = talksFor_(emp.id).filter(x => x.talkId === String(p.talkId) && x.round === Number(p.round))[0];
+    if (!t) throw new Error('That talk is no longer on your list. Close My BWC and sign in again.');
+    if (t.answer && t.answer !== answer) throw new Error('You have already answered this one.');
+    if (!t.answer) appendObj_('TalkReplies', { talkId: t.talkId, empId: emp.id, round: String(t.round), answer, note: /^[=+\-@]/.test(note) ? "'" + note : note, at: iso_(new Date()).slice(0, 16).replace('T', ' ') });
+  } finally { lock.releaseLock(); }
+  return { ok: true, talks: talksFor_(emp.id) };
+}
 function alerts_(empId) {
   const now = Date.now(), since = now - ALERT_DAYS * 864e5, out = [];
   const when = ep => Utilities.formatDate(new Date(Number(ep)), TZ, 'dd MMM, HH:mm'), wdOf = ep => workDay_(ep);
@@ -478,6 +508,11 @@ function alerts_(empId) {
     const d = JSON.parse(q.data || '{}');
     out.push({ level: 'bad', kind: 'REQ_REJECTED', date: d.date || '', text: 'Your ' + (REQ_LABEL_[q.kind] || q.kind.toLowerCase()) + ' request' + (d.date ? ' for ' + Utilities.formatDate(new Date(d.date + 'T12:00:00+05:30'), TZ, 'dd MMM') : '') + ' was turned down' + (q.decisionNote ? ': “' + String(q.decisionNote).slice(0, 120) + '”' : '') + '.' });
   });
+  // 8. A complaint talk to confirm. Never allowed to stop a sign-in or a punch.
+  try {
+    const tk = talksFor_(empId).filter(t => !t.answer);
+    if (tk.length) out.push({ level: 'wait', kind: 'TALK', text: 'Did your manager talk to you about the customer complaints of ' + tk.slice(0, 2).map(t => Utilities.formatDate(new Date(t.workDay + 'T12:00:00+05:30'), TZ, 'dd MMM')).join(' and ') + (tk.length > 2 ? ' and ' + (tk.length - 2) + ' more' : '') + '? Please answer in My BWC.' });
+  } catch (e) { console.warn('complaint talks: ' + e.message); }
   const rank = { bad: 0, wait: 1, info: 2 };
   return out.sort((a, b) => rank[a.level] - rank[b.level] || String(a.date || '').localeCompare(String(b.date || ''))).slice(0, 10);
 }
@@ -1556,6 +1591,7 @@ function portal_(p) {
     punches: allP.filter(r => Number(r.epoch) >= start && Number(r.epoch) < end).map(r => ({ punchId: r.punchId, empId: r.empId, type: r.type, time: r.time, epoch: r.epoch, store: r.store, status: r.status, reason: r.reason,
       why: r.status === 'REJECTED' ? whyRejected_(r) : undefined })),
     alerts: alerts_(emp.id),
+    talks: (() => { try { return talksFor_(emp.id); } catch (e) { console.warn('complaint talks: ' + e.message); return []; } })(),
     draft: open ? null : draftFor_(emp.id, month),
     importedShifts: imp.filter(r => r.month === month),
     handoverIns: handoverIns_(everyP, allP, start, end),
