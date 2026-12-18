@@ -20,7 +20,7 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
    `clasp deploy -i <that ID> -d "<description>"` — never a bare `clasp deploy`, which makes a new URL.
    Before pushing, `clasp pull` and check `git status` is clean, so editor-side changes aren't overwritten.
    After deploying, tag the commit `backend-v<N>` and push the tag.
-5. Current production version: **46**, deployed 2026-12-17 (My BWC shows a shift's complaints before the manager's talk, messages to the manager; goes with stock app v139). v45: complaint talks (see below). v44: approve staff requests with corrected times. v43: released-month attendance import admin-only. v42: draft payslips + pay queries. v41: pay revisions
+5. Current production version: **47**, deployed 2026-12-18 (faster sign-in: each tab read once per call — see below). v46 (2026-12-17: My BWC shows a shift's complaints before the manager's talk, messages to the manager; goes with stock app v139). v45: complaint talks (see below). v44: approve staff requests with corrected times. v43: released-month attendance import admin-only. v42: draft payslips + pay queries. v41: pay revisions
    with effective dates, missing-attendance sheet import. v40: punch attempt log, Trace, login reminders, one shift per work day. v39: forgot-IN punch, release check, handover in My BWC. v38: refuses duplicate manual punches. v37: safer correction approvals. v36: attendance fixes. v35: several self-updating face references, sharper model. v34: one head turn, photo punch fallback. v33 was the `LOCK_BUSY` punch lock-timeout fix;
    the matching `index.html` auto-retry is live on GitHub Pages).
 
