@@ -93,7 +93,7 @@ function doGet() {
 }
 
 function doPost(e) {
-  let out;
+  let out; resetRowCache_();
   try {
     const p = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     const fn = ACTIONS[p.action];
@@ -211,7 +211,7 @@ function punchCore_(p) {
   // happens BEFORE anything is written (no row, no auto-enroll), so it's always safe to retry with the same
   // selfie — tagged LOCK_BUSY so the client can retry automatically instead of the employee just seeing an
   // error and possibly walking away with their punch never recorded.
-  try { lock.waitLock(10000); } catch (e) { throw new Error('LOCK_BUSY: The server was busy for a moment — please tap Punch again.'); }
+  try { waitLock_(lock, 10000); } catch (e) { throw new Error('LOCK_BUSY: The server was busy for a moment — please tap Punch again.'); }
   let rowNum, type, when, result, punchId, forgot = null;
   try {
     const now = Date.now();
@@ -442,7 +442,7 @@ function talkReply_(p) {
   if (['YES', 'NO', 'DISAGREE', 'SAY'].indexOf(answer) < 0) throw new Error('Pick an answer');
   if (answer === 'DISAGREE' && note.length < 5) throw new Error('Write what you do not agree with, in a few words.');
   if (answer === 'SAY' && note.length < 3) throw new Error('Write your message first.');
-  const lock = LockService.getScriptLock(); lock.waitLock(20000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 20000);
   try {
     const t = talksFor_(emp.id).filter(x => x.talkId === String(p.talkId) && x.round === Number(p.round))[0];
     if (!t) throw new Error('That talk is no longer on your list. Close My BWC and sign in again.');
@@ -865,7 +865,7 @@ function delPayRevision_(p) {
   const who = auth_(p, true);
   const id = normId_(p.empId), eff = String(p.effective || '');
   if (!eff) throw new Error('Pick a dated revision — the starting pay can only change by adding a revision');
-  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 30000);
   try {
     const all = rows_('Employees'), i = all.findIndex(r => r.id === id);
     if (i < 0) throw new Error('Employee not found');
@@ -966,7 +966,7 @@ function saveStore_(p) {
 
 function reviewPunch_(p) {
   const who = auth_(p, true);
-  const lock = LockService.getScriptLock(); lock.waitLock(20000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 20000);
   let learned = 0;
   try {
     const all = rows_('Punches'); const i = all.findIndex(r => r.punchId === p.punchId);
@@ -993,7 +993,7 @@ function learnFromApproved_(punches) {
 function approvePunches_(p) {
   const who = auth_(p, true);
   const want = {}; (Array.isArray(p.punchIds) ? p.punchIds : []).slice(0, 500).forEach(id => { want[String(id)] = true; });
-  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 30000);
   try {
     const all = rows_('Punches'), when = iso_(new Date()), done = [];
     all.forEach((r, i) => {
@@ -1060,7 +1060,7 @@ function importMissing_(p) {
   const rows = Array.isArray(p.rows) ? p.rows : [];
   if (!rows.length) throw new Error('No rows to import');
   if (rows.length > 1500) throw new Error('Too many rows — split the sheet');
-  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 30000);
   try {
     const emps = {}; rows_('Employees').forEach(e => { emps[e.id] = e; });
     const stores = {}; rows_('Stores').forEach(s => { stores[s.code] = s; });
@@ -1137,7 +1137,7 @@ function cleanupDuplicatePunches_(p) {
   const ids = Array.isArray(p.punchIds) ? p.punchIds.map(String) : [];
   if (!ids.length) throw new Error('No punchIds provided');
   const lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  waitLock_(lock, 20000);
   try {
     const all = rows_('Punches');
     const byId = new Map(all.map((r, i) => [r.punchId, i]));
@@ -1163,7 +1163,7 @@ function flagPunchesReview_(p) {
   const items = Array.isArray(p.items) ? p.items : [];
   if (!items.length) throw new Error('No items provided');
   const lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  waitLock_(lock, 20000);
   try {
     const all = rows_('Punches');
     const byId = new Map(all.map((r, i) => [r.punchId, i]));
@@ -1283,7 +1283,7 @@ function importMonth_(p) {
   const month = p.month;
   if (!/^\d{4}-\d{2}$/.test(month || '')) throw new Error('Month is required');
   if (released_()[month] && !p.force) throw new Error(month + ' payslips are already released to staff. Withdraw the release first, then import again.');
-  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 30000);
   try {
     const stamp = iso_(new Date()), src = 'V9 import ' + month;
     // 1. Employees: update master fields, add new people, never touch PINs
@@ -1385,7 +1385,7 @@ function planSave_(p) {
   const mine = mgrStores_(emp);
   const items = Array.isArray(p.shifts) ? p.shifts : [];
   if (!items.length || items.length > 120) throw new Error('Nothing to save');
-  const lock = LockService.getScriptLock(); lock.waitLock(20000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 20000);
   try {
     const emps = {}; rows_('Employees').forEach(e => { emps[e.id] = e; });
     const all = rows_('Shifts'); const today = today_(); const now = iso_(new Date());
@@ -1501,7 +1501,10 @@ function setup() {
 /* ============================== HELPERS ============================== */
 let SS_ = null; const CACHE_ = {};
 function ss_() { return SS_ || (SS_ = SpreadsheetApp.openById(SHEET_ID)); }
-function sheet_(name) {
+// Every caller of sheet_() may write to the tab, so the tab stops being remembered for the rest of this call
+// (rows_ reads it fresh from then on). Reads go through sheetRaw_.
+function sheet_(name) { RC_DIRTY_[name] = true; delete RC_[name]; return sheetRaw_(name); }
+function sheetRaw_(name) {
   let sh = ss_().getSheetByName(name);
   if (!sh) {
     sh = ss_().insertSheet(name);
@@ -1509,16 +1512,26 @@ function sheet_(name) {
     sh.getRange(1, 1, 1, SHEETS[name].length).setValues([SHEETS[name]]).setFontWeight('bold');
     sh.setFrozenRows(1);
   } else if (!HDR_OK_[name]) {                       // add any new columns to sheets created by an older version
-    const want = SHEETS[name], have = sh.getRange(1, 1, 1, want.length).getValues()[0];
-    if (have.join() !== want.join()) {
-      sh.getRange(1, 1, sh.getMaxRows(), want.length).setNumberFormat('@');
-      sh.getRange(1, 1, 1, want.length).setValues([want]).setFontWeight('bold');
+    const want = SHEETS[name];
+    if (hdrCache_()[name] !== want.join()) {         // checked in the last 6 h for these exact columns → skip the extra read
+      const have = sh.getRange(1, 1, 1, want.length).getValues()[0];
+      if (have.join() !== want.join()) {
+        sh.getRange(1, 1, sh.getMaxRows(), want.length).setNumberFormat('@');
+        sh.getRange(1, 1, 1, want.length).setValues([want]).setFontWeight('bold');
+      }
+      HDR_CACHE_[name] = want.join();
+      try { CacheService.getScriptCache().put('hdr_ok', JSON.stringify(HDR_CACHE_), 21600); } catch (e) { /* only a speed-up */ }
     }
     HDR_OK_[name] = true;
   }
   return sh;
 }
 const HDR_OK_ = {};
+let HDR_CACHE_ = null;
+function hdrCache_() {
+  if (!HDR_CACHE_) { try { HDR_CACHE_ = JSON.parse(CacheService.getScriptCache().get('hdr_ok') || '{}'); } catch (e) { HDR_CACHE_ = {}; } }
+  return HDR_CACHE_;
+}
 function writeAll_(name, objs) {
   const sh = sheet_(name), h = SHEETS[name], n = sh.getLastRow();
   if (n > 1) sh.getRange(2, 1, n - 1, h.length).clearContent();
@@ -1528,8 +1541,20 @@ function writeAll_(name, objs) {
 }
 const TIME_FIELDS_ = ['start', 'end', 'inT', 'outT'];   // HH:mm fields Sheets sometimes auto-converts to a Date (date portion is the bogus 1899-12-30 time epoch — discard it, keep only the time)
 const DATE_FIELDS_ = ['effective', 'checkBy', 'date', 'doj'];   // plain yyyy-MM-dd fields Sheets sometimes auto-converts to a Date — keep only the date, no time/offset (fixes shift-planner dates showing as blank/'—')
+// A sign-in used to read the whole Punches tab 5 times and ~25 tabs in all, each a full sheet read. Within one call
+// each tab is now read once and remembered, until something writes to it (sheet_) or a script lock is taken
+// (waitLock_), when it is read fresh. Callers get their own copies of the rows, so changing one never leaks.
+let RC_ = {}, RC_DIRTY_ = {};
+function resetRowCache_() { RC_ = {}; RC_DIRTY_ = {}; }
+function waitLock_(lock, ms) { lock.waitLock(ms); RC_ = {}; }
 function rows_(name) {
-  const sh = sheet_(name); const n = sh.getLastRow();
+  if (!RC_DIRTY_[name] && RC_[name]) return RC_[name].map(o => Object.assign({}, o));
+  const out = readRows_(name);
+  if (!RC_DIRTY_[name]) RC_[name] = out.map(o => Object.assign({}, o));
+  return out;
+}
+function readRows_(name) {
+  const sh = sheetRaw_(name); const n = sh.getLastRow();
   if (n < 2) return [];
   const h = SHEETS[name];
   return sh.getRange(2, 1, n - 1, h.length).getValues().map(v => {
@@ -1753,7 +1778,7 @@ function reviewRequest_(p) {
     const w = correctionWindow_(q);
     if (w.long) throw new Error('This works out to a ' + ((w.outEp - w.inEp) / 3600000).toFixed(1) + ' h shift (' + iso_(new Date(w.inEp)).slice(5, 16).replace('T', ' ') + ' → ' +
       iso_(new Date(w.outEp)).slice(5, 16).replace('T', ' ') + ') — probably an AM/PM mistake. Correct the times on the request and approve again.');
-    const lock = LockService.getScriptLock(); lock.waitLock(20000);
+    const lock = LockService.getScriptLock(); waitLock_(lock, 20000);
     try {
       if (q.kind === 'CORRECTION') supersedePunches_(q.empId, w.from, w.to, w.keep, 'Superseded by ' + q.kind + ' ' + q.requestId, who.user);
       if (q.kind === 'CORRECTION') {
@@ -1827,7 +1852,7 @@ function dropRows_(name, keep) {   // delete matching rows bottom-up, leaving ev
 function testAccount_(p) {
   const who = auth_(p, true);
   const id = 'WAFF-901', pin = /^\d{4}$/.test(p.pin || '') ? p.pin : '2468';
-  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 30000);
   try {
     const stores = rows_('Stores').filter(s => s.active !== 'No' && s.lat !== '');
     const branch = (stores[0] || rows_('Stores')[0] || { code: 'TEST' }).code;
@@ -1876,7 +1901,7 @@ function shareDraft_(p) {
   const month = String(p.month || '');
   if (!/^\d{4}-\d{2}$/.test(month)) throw new Error('Month is required');
   if (released_()[month]) throw new Error(monthName_(month) + ' payslips are already released');
-  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 30000);
   try {
     const had = rows_('DraftShares').some(r => r.month === month);
     if (p.withdraw) {
@@ -1910,7 +1935,7 @@ function releaseMonth_(p) {
   const who = auth_(p, true);
   const month = String(p.month || '');
   if (!/^\d{4}-\d{2}$/.test(month)) throw new Error('Month is required');
-  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  const lock = LockService.getScriptLock(); waitLock_(lock, 30000);
   try {
     const rel = rows_('Releases'), i = rel.findIndex(r => r.month === month);
     if (p.release === false) {

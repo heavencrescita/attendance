@@ -994,6 +994,10 @@ function logout() {
   show('s-login');
 }
 $('pin').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
+// The face models are ~11 MB. They used to start downloading only after the PIN was accepted, so a slow phone waited
+// for the server and then for the download. Start as soon as the page is up, while the employee types; a failed
+// load resets itself and is tried again after sign-in.
+setTimeout(() => { Live.load().catch(() => {}); Live.loadFaceId().catch(() => {}); }, 400);
 </script>
 </body>
 </html>

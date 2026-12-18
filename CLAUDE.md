@@ -153,6 +153,16 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
   A failure here must never stop a sign-in or a punch. `me.html`: `talks()`, `talkCard()`. Test: `node backend-test-talks.js`.
 - The refund shown is information, not a deduction. "Yes" means it was discussed, not that the person agrees to pay.
 
+## Faster sign-in (2026-12-18, backend v47)
+- `rows_` remembers each tab for the rest of one call (`RC_`; callers get copies). Any `sheet_()` call marks that tab written
+  (`RC_DIRTY_`) so it is read fresh from then on — reads go through `sheetRaw_`; `waitLock_(lock, ms)` (used for every lock)
+  clears the memory so nothing read before a lock is trusted after it; `doPost` starts clean (`resetRowCache_`).
+  A punch-page sign-in went from 5 full reads of Punches (~14 tab reads) to 1; My BWC from 3 to 1.
+- The column-header check per tab is cached for 6 h in the script cache (`hdr_ok`, keyed by the exact column list).
+- index.html starts downloading the face models (~11 MB) 0.4 s after the page opens instead of after the PIN is accepted.
+- Write new code that writes to a tab through `sheet_()` / the write helpers, never `ss_().getSheetByName()` on a SHEETS tab,
+  or a later `rows_` in the same call may see old rows.
+
 ## Conventions
 - Never enter the HR/admin PIN or log into the web app as staff/HR/admin on the user's behalf —
   use the Apps Script IDE's own Run feature (owner-authorized) for anything that needs server-side
@@ -171,8 +181,8 @@ Employee face-check attendance/payroll app for The Belgian Waffle Cafe (Heaven C
 - `admin.html`: `act()` POST helper has no double-submit guard.
 - No `LockService` around `reviewRequest_`, `bulkApproveFaceResets_`, `resetPin_`, `bulkPins_`,
   `addReg_`/`delReg_`, `staffRespond_`.
-- `punch_`/`staffStatus_` do full unfiltered `Punches` sheet scans; `bootstrap_`/`portal_` make
-  10-15+ `rows_()` calls per request. Perf, not correctness.
+- The whole `Punches` tab (every punch since launch) is still read once per call (v47 stopped the repeats). If sign-in is
+  still slow, archive released months to another tab (admin history and Trace read them too).
 - `importMonth_`/`saveEmployee_`/`saveStore_` silently swallow bad numeric input into defaults
   instead of rejecting it.
 - CSV/XLSX export formula-injection exposure (unescaped leading `=`/`+`/`-`/`@`).
